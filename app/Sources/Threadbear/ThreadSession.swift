@@ -21,6 +21,9 @@ final class ThreadSession {
     nonisolated static let eventsPage = 500
 
     let threadId: String
+    /// Mike opened this thread with it still saying "Woke up", so the bear on
+    /// its newest wake note plays its waking up, the first time it's shown.
+    @ObservationIgnored var wakeUpPending = false
     /// Set for a sub-agent's transcript: read-only, read whole from
     /// `threads.subagent` (again for more while it runs), never subscribed.
     let subagentId: String?
@@ -110,9 +113,9 @@ final class ThreadSession {
     /// thread, then hands them to the view and subscribes.
     func open(width: CGFloat) {
         guard state == .idle || state.isFailed, loadTask == nil, let appModel = app else { return }
-        // Another runner's thread connects to its runner first, in the load
-        // below; this Mac's waits for the app's own connection, which
-        // opens it once it's up.
+        // Another runner's thread goes ahead and fails in the load below if
+        // this Mac's runner isn't connected, saying so; this Mac's waits for
+        // the app's own connection, which opens it once it's up.
         let remote = appModel.isRemote(threadId)
         guard remote || appModel.client != nil else { return }
         if let subagentId {
@@ -124,6 +127,8 @@ final class ThreadSession {
         failureHeadline = nil
         let threadId = threadId
         let expanded = expanded
+        // Another Mac's thread draws no pictures from this Mac (MarkdownRenderer.localPictures).
+        let localPictures = !(app?.isRemote(threadId) ?? false)
         // File rows name folders from the thread's folder.
         let root = app?.threads[threadId]?.cwd
         let signpost = perfLog.beginInterval("open", id: perfLog.makeSignpostID(), "\(threadId)")
@@ -172,7 +177,7 @@ final class ThreadSession {
                     _ = model.setBackground(background)
                     if debug { print(String(format: "    after model %.0f MB", memoryMB())) }
                     let start = max(0, model.rows.count - Self.initialRows)
-                    TranscriptController.renders.prepare(Array(model.rows[start...]), expanded: expanded, width: width)
+                    TranscriptController.renders.prepare(Array(model.rows[start...]), expanded: expanded, width: width, localPictures: localPictures)
                     if debug { print(String(format: "    after prepare %.0f MB", memoryMB())) }
                     return (model, start)
                 }.value
@@ -184,7 +189,7 @@ final class ThreadSession {
                 }
                 feed = ThreadFeed(model: model)
                 // Another runner's thread through Convex: its seqs have gaps.
-                feed.sparse = appModel.viaRelay(threadId)
+                feed.sparse = appModel.isRemote(threadId)
                 displayStart = prepared.1
                 state = .loaded
                 perfLog.endInterval("open", signpost)
@@ -206,6 +211,8 @@ final class ThreadSession {
         missing = false
         let threadId = threadId
         let expanded = expanded
+        // Another Mac's thread draws no pictures from this Mac (MarkdownRenderer.localPictures).
+        let localPictures = !(app?.isRemote(threadId) ?? false)
         let root = app?.threads[threadId]?.cwd
         loadTask = Task {
             defer { loadTask = nil }
@@ -217,7 +224,7 @@ final class ThreadSession {
                     model.load(events: reply.events, inProgress: [])
                     if let live { _ = model.setLiveTurn("", startedAt: live) }
                     let start = max(0, model.rows.count - Self.initialRows)
-                    TranscriptController.renders.prepare(Array(model.rows[start...]), expanded: expanded, width: width)
+                    TranscriptController.renders.prepare(Array(model.rows[start...]), expanded: expanded, width: width, localPictures: localPictures)
                     return (model, start)
                 }.value
                 feed = ThreadFeed(model: prepared.0)
@@ -296,26 +303,40 @@ final class ThreadSession {
     /// restart turned them away; a dropped connection keeps them showing.
     @ObservationIgnored private var resending: Set<String> = []
 
+    /// Held for the new runner: it stays through a dropped connection, and
+    /// its bubble says it goes when the runner's back.
     func holdForResend(_ id: String) {
-        if hasPending(id) { resending.insert(id) }
+        guard hasPending(id) else { return }
+        resending.insert(id)
+        updatePending { list in
+            if let index = list.firstIndex(where: { $0.id == id }) { list[index].waitingForRunner = true }
+        }
     }
 
-    /// Reads the thread again from scratch, when the way it's reached has
-    /// changed (the direct link went on or off).
-    func reload(width: CGFloat) {
-        guard subagentId == nil, loadTask == nil else { return }
-        // The caller has let the old subscription go, over the old way.
-        subscribed = false
-        feed = ThreadFeed()
-        displayStart = 0
-        state = .idle
-        view?.reloadAll()
-        open(width: width)
+    /// Sent while a restart is under way: a drop as the old runner closes
+    /// doesn't take its bubble away before the send hears of it and holds
+    /// it for the new runner (AppModel.post). No note under it yet.
+    func keepThroughDrop(_ id: String) {
+        guard hasPending(id) else { return }
+        resending.insert(id)
     }
 
-    /// Another runner's thread whose runner can't be reached any more: the
-    /// transcript goes and the reason shows in its place, with Try again,
-    /// rather than an old transcript that's quietly stopped updating.
+    /// Messages waiting to go again on a new runner: if the app quits
+    /// first, their words go in the box for next time (DraftStore).
+    var heldForResend: [PendingMessage] { pending.filter { resending.contains($0.id) } }
+
+    /// The new runner is up and it's going now: the spinner again, and
+    /// the note goes.
+    func sendingAgain(_ id: String) {
+        updatePending { list in
+            if let index = list.firstIndex(where: { $0.id == id }), list[index].waitingForRunner { list[index].waitingForRunner = false }
+        }
+    }
+
+    /// Another runner's thread that can't be reached any more (this Mac's
+    /// runner, which it goes through, isn't connected): the transcript goes
+    /// and the reason shows in its place, with Try again, rather than an old
+    /// transcript that's quietly stopped updating.
     func markUnreachable(_ error: Error) {
         guard subagentId == nil, loadTask == nil else { return }
         subscribed = false
@@ -540,6 +561,14 @@ final class ThreadSession {
         view?.apply(removed: removed, inserted: inserted, updated: updated)
     }
 
+    private static func cardSeq(_ row: TranscriptRow?) -> Int? {
+        if case .asks(let card)? = row?.content { return card.seq }
+        return nil
+    }
+
+    /// The card that's just turned up, until the composer has settled it in.
+    @ObservationIgnored var arrivingCard: Int?
+
     private func syncOpenCard() {
         if feed.model.openTurn == nil {
             let latest = feed.model.rows.reversed().lazy.compactMap { row -> TurnCompletion? in
@@ -552,6 +581,9 @@ final class ThreadSession {
         }
         let card = feed.model.openCard
         guard card != openCard else { return }
+        // A card turning up as he watches, rather than one that was there
+        // when the thread opened: only this one settles in (`ComposerCard`).
+        if let seq = Self.cardSeq(card), seq != Self.cardSeq(openCard), state == .loaded, !rebuilding, view != nil { arrivingCard = seq }
         openCard = card
         app?.relayCardChanged(threadId)
     }
@@ -565,12 +597,14 @@ final class ThreadSession {
         loadingOlder = true
         let width = view?.width ?? 800
         let expanded = expanded
+        // Another Mac's thread draws no pictures from this Mac (MarkdownRenderer.localPictures).
+        let localPictures = !(app?.isRemote(threadId) ?? false)
         if displayStart > 0 {
             let newStart = max(0, displayStart - Self.pageRows)
             let rows = Array(feed.model.rows[newStart..<displayStart])
             Task {
                 await Task.detached(priority: .userInitiated) {
-                    TranscriptController.renders.prepare(rows, expanded: expanded, width: width)
+                    TranscriptController.renders.prepare(rows, expanded: expanded, width: width, localPictures: localPictures)
                 }.value
                 // Where the reader is, read while the table and `displayStart`
                 // still agree (a flush may have landed during the await).
@@ -609,7 +643,7 @@ final class ThreadSession {
                     let result = copy.prepend(olderEvents: page.events)
                     if page.atStart { copy.knownStart = true }
                     let newStart = max(0, result.added - Self.pageRows)
-                    TranscriptController.renders.prepare(Array(copy.rows[newStart..<result.added]), expanded: expanded, width: width)
+                    TranscriptController.renders.prepare(Array(copy.rows[newStart..<result.added]), expanded: expanded, width: width, localPictures: localPictures)
                     return (copy, result)
                 }.value
                 // Read the scroll anchor before the model changes under the
@@ -676,18 +710,32 @@ final class ThreadSession {
 
     // MARK: Actions
 
-    /// Ticks an ask on the open card. The runner's thread.updated and
-    /// asks.ticked event bring the change back.
+    /// Ticks an ask on the open card. The box changes at once and goes back
+    /// if the runner refuses. A click while one's on its way does nothing, so
+    /// a double click doesn't undo itself, and two can't overlap: if both
+    /// failed, the second's rollback would leave the first's guess showing.
+    /// The runner's thread.updated and asks.ticked event bring the change back.
     func tickAsk(asksSeq: Int, index: Int, ticked: Bool) {
-        guard let client = app?.client(for: threadId) else { return }
+        guard let app, let client = app.client(for: threadId) else { return }
         let threadId = threadId
-        Task {
+        let key = BusyKey.tickAsk(threadId, asksSeq: asksSeq, index: index)
+        guard !app.isBusy(key) else { return }
+        if askShown(asksSeq: asksSeq, index: index) != nil { app.threads[threadId]?.asks[index].ticked = ticked }
+        app.whileBusy(key) { [self] in
             do {
                 _ = try await client.tickAsk(threadId: threadId, asksSeq: asksSeq, index: index, ticked: ticked)
             } catch {
-                app?.show(error)
+                if askShown(asksSeq: asksSeq, index: index) == ticked { app.threads[threadId]?.asks[index].ticked = !ticked }
+                app.show(error)
             }
         }
+    }
+
+    /// Whether the ask is ticked now, or nil if that card has gone: a newer
+    /// card's ask at the same place mustn't be changed.
+    private func askShown(asksSeq: Int, index: Int) -> Bool? {
+        guard let thread = app?.threads[threadId], thread.asksSeq == asksSeq, thread.asks.indices.contains(index) else { return nil }
+        return thread.asks[index].ticked
     }
 
     /// Requests being read for their cards (docs/protocol.md, "Asking
@@ -740,6 +788,12 @@ final class ThreadSession {
             } catch {
                 self.stopAnswering(approvalId)
                 app?.show(error)
+                // Read it again, so the card shows what's true now and a
+                // second click answers that: a request refused as changed
+                // since the card showed it (a folder made since, or a
+                // runner updated in between) never starts on the old card,
+                // which would otherwise be all a retry could send.
+                self.loadStartRequest(approvalId)
             }
         }
         return true
@@ -763,16 +817,47 @@ final class ThreadSession {
         view?.refreshCard(approvalId)
     }
 
+    /// Calls Mike has unticked on a card with queued calls (docs/protocol.md,
+    /// "Queued calls"), by approval id: the card's own call's item id and
+    /// any queued ones'. Everything else on the card is ticked.
+    private(set) var untickedCalls: [String: Set<String>] = [:]
+
+    func toggleQueuedCall(approvalId: String, itemId: String) {
+        guard !answering.contains(approvalId) else { return }
+        var unticked = untickedCalls[approvalId] ?? []
+        if unticked.remove(itemId) == nil { unticked.insert(itemId) }
+        untickedCalls[approvalId] = unticked
+        view?.refreshCard(approvalId)
+    }
+
+    /// What Allow on a card with a queue sends: its own call's answer, and
+    /// each queued call's, from the ticks. Deny denies the lot. Nil for a
+    /// card with nothing queued.
+    func queuedDecisions(approvalId: String, decision: ApprovalDecision) -> (own: ApprovalDecision, queued: [String: ApprovalDecision])? {
+        guard case .approval(let item)? = feed.model.item(id: "ap:\(approvalId)")?.content, !item.queued.isEmpty else { return nil }
+        let unticked = untickedCalls[approvalId] ?? []
+        let allow = decision == .allow || decision == .allowAlways
+        var queued: [String: ApprovalDecision] = [:]
+        for call in item.queued { queued[call.approvalId] = allow && !unticked.contains(call.approvalId) ? .allow : .deny }
+        let own: ApprovalDecision = allow && !unticked.contains(item.request.itemId ?? "") ? .allow : .deny
+        return (own, queued)
+    }
+
     func respond(approvalId: String, decision: ApprovalDecision, answers: [String: String]?, message: String?) {
         guard !answering.contains(approvalId) else { return }
         if decision != .answered, answerStartRequest(approvalId: approvalId, allow: decision != .deny) { return }
         guard let client = app?.client(for: threadId) else { return }
         let threadId = threadId
+        // A card with queued calls answers them all at once, by the ticks.
+        let stacked = decision == .answered ? nil : queuedDecisions(approvalId: approvalId, decision: decision)
+        // Nothing ticked: Allow has nothing to allow.
+        if let stacked, decision != .deny, stacked.own == .deny, !stacked.queued.values.contains(.allow) { return }
+        let decision = stacked?.own ?? decision
         ActivityRecorder.shared.answered(threadId: threadId, decision: decision)
         startAnswering(approvalId)
         Task {
             do {
-                try await client.respond(threadId: threadId, approvalId: approvalId, decision: decision, message: message, answers: answers)
+                try await client.respond(threadId: threadId, approvalId: approvalId, decision: decision, message: message, answers: answers, queued: stacked?.queued)
             } catch {
                 self.stopAnswering(approvalId)
                 app?.show(error)
@@ -781,18 +866,28 @@ final class ThreadSession {
     }
 
     /// Go ahead on a "Plan first" plan card (docs/protocol.md).
+    /// The card spins like an approval's until the answer lands.
     func approvePlan(itemId: String) {
-        guard let client = app?.client(for: threadId) else { return }
+        guard !answering.contains(itemId), let client = app?.client(for: threadId) else { return }
         let threadId = threadId
         ActivityRecorder.shared.answered(threadId: threadId, decision: .allow)
+        startAnswering(itemId)
         Task {
             do {
                 try await client.approvePlan(threadId: threadId, itemId: itemId)
+                // The card turns into its approved state by itself. Let go
+                // a little later in case that never comes, so it can be
+                // pressed again.
+                try? await Task.sleep(for: Self.planLetGo)
             } catch {
                 app?.show(error)
             }
+            self.stopAnswering(itemId)
         }
     }
+
+    /// A var only so tests can make it short.
+    static var planLetGo: Duration = .seconds(5)
 
     /// Sends a secret card's answer (docs/protocol.md, "Secrets") to the
     /// thread's own runner, this Mac's or another's. Nil once it's gone,
@@ -814,23 +909,34 @@ final class ThreadSession {
         }
     }
 
-    /// Copies the whole thread, fetching any older pages first.
+    /// Copies the whole thread, fetching any older pages first, which takes
+    /// a while on a long one: the banner says so until it's on the clipboard.
+    /// A page that can't be read leaves the clipboard alone and says why,
+    /// rather than copying part of the thread as if it were all of it.
     func copyTranscript() {
-        guard let client = app?.client(for: threadId) else { return }
+        guard let app, let client = app.client(for: threadId) else { return }
         let threadId = threadId
-        let title = app?.threads[threadId]?.title ?? ""
-        var events = feed.model.events
-        Task {
+        let title = app.threads[threadId]?.title ?? ""
+        let newest = feed.model.events
+        app.whileBusy(BusyKey.copying(threadId), note: "Copying the transcript…") {
+            var events = newest
             var first = events.first?.seq ?? 0
-            while first > 1 {
-                guard let page = try? await client.events(threadId: threadId, beforeSeq: first, limit: 2000), !page.events.isEmpty else { break }
-                events = page.events + events
-                first = page.events.first?.seq ?? 1
+            do {
+                while first > 1 {
+                    let page = try await client.events(threadId: threadId, beforeSeq: first, limit: 2000)
+                    guard !page.events.isEmpty else { break }
+                    events = page.events + events
+                    first = page.events.first?.seq ?? 1
+                }
+            } catch {
+                app.show(error)
+                return
             }
             let all = events
             // Items, not rows: nothing folded in a group is left out.
             let text = await Task.detached { MarkdownExport.transcript(title: title, rows: TranscriptModel(events: all).items) }.value
-            app?.copyToPasteboard(text)
+            app.copyToPasteboard(text)
+            app.flashDone("Transcript copied")
         }
     }
 }

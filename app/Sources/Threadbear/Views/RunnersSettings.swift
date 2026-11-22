@@ -4,7 +4,7 @@ import ThreadbearCore
 /// Settings > Runners: the machines Threadbear runs threads on, and which
 /// one new threads start on. Deliberately thin: a runner is set up on its
 /// own machine (its runner.json, INSTALL.md section 6 for a Linux server),
-/// so naming, adding or pairing one is a job for an agent, which the ⓘ
+/// so naming or adding one is a job for an agent, which the ⓘ
 /// says. The controls are the default, which is this Mac's own choice, and
 /// the runners' order, which is everyone's: it's the one the phone sets,
 /// and its new threads start on the first one online in it (backend API 58).
@@ -31,19 +31,16 @@ struct RunnersSettings: View {
 
             SettingsSection("Runners",
                             about: canOrder
-                                ? "The machines your threads can run on, in your order. New threads from your phone start on the first one that's online. Drag a runner by its handle to change the order. Each runner is set up on its own machine."
+                                ? "The machines your threads can run on, in your order. New threads from your phone start on the first one that's online. Drag a runner to change the order. Each runner is set up on its own machine."
                                 : "The machines your threads can run on. Each runner is set up on its own machine.",
-                            ask: "add one, rename one, pair it with this Mac or change how it runs. It knows how, and a Linux server's steps are in INSTALL.md.") {
+                            ask: "add one, rename one or change how it runs. It knows how, and a Linux server's steps are in INSTALL.md.") {
                 if canOrder {
-                    let ids = app.orderedRunnerIds
-                    ForEach(ids, id: \.self) { id in
+                    ReorderList(ids: app.orderedRunnerIds, style: .formRows, preview: app.runnerDragPreview, commit: { app.setRunnerOrder($0) }) { id in
                         row(for: id, movable: true)
-                            .draggable(id)
-                            .dropDestination(for: String.self) { dropped, _ in
-                                guard let from = dropped.first, from != id, ids.contains(from) else { return false }
-                                app.moveRunner(from, to: id)
-                                return true
-                            }
+                            .accessibilityAction(named: "Move up") { app.moveRunner(id, by: -1) }
+                            .accessibilityAction(named: "Move down") { app.moveRunner(id, by: 1) }
+                            // A Form row's height on the Mac, to match the sections around.
+                            .frame(minHeight: 38)
                     }
                 } else {
                     RunnerRow(icon: app.selfRunnerIcon, name: selfName, status: "This Mac", isDefault: app.defaultRunnerId == nil)
@@ -52,19 +49,8 @@ struct RunnersSettings: View {
                     }
                 }
             }
-
-            SettingsSection("Other machines' threads",
-                            about: "Threads on other machines open through this Mac's runner and Convex, with no network link between the machines. Tool output stays on the machine that ran it for now. Connecting directly reaches the other machine over Tailscale instead, and needs it paired with this Mac.",
-                            ask: "explain how other machines' threads reach this Mac, or pair one for a direct connection.") {
-                @Bindable var app = app
-                Toggle("Connect to other machines directly", isOn: $app.directRemoteLink)
-                    .tip("Open other machines' threads over Tailscale instead of through Convex")
-            }
         }
         .formStyle(.grouped)
-        .fixedSize(horizontal: false, vertical: true)
-        .scrollIndicators(.never)
-        .scrollDisabled(true)
     }
 
     private var defaultBinding: Binding<String?> {
@@ -74,7 +60,7 @@ struct RunnersSettings: View {
     /// The order is in once this Mac's runner and its backend have it (API 58).
     /// Not before this Mac's own id is known (runners.list): a move then
     /// would save an order without it and push it down the phone's list.
-    private var canOrder: Bool { app.runnerOrder != nil && !app.remoteRunners.isEmpty && app.runners.contains(where: \.isSelf) }
+    private var canOrder: Bool { app.canOrderRunners }
 
     @ViewBuilder private func row(for id: String, movable: Bool) -> some View {
         if let runner = app.remoteRunners.first(where: { $0.id == id }) {
@@ -88,14 +74,12 @@ struct RunnersSettings: View {
     private var selfName: String { app.runners.first(where: \.isSelf)?.name ?? "This Mac" }
 
     private func status(_ runner: RemoteRunner) -> String {
-        if app.directRemoteLink, runner.tokenFile == nil { return "Not paired with this Mac" }
-        return runner.online ? "Online" : "Offline"
+        runner.online ? "Online" : "Offline"
     }
 }
 
 /// A runner: its icon, name and how it is, with a star on the default, and
-/// in the ordered list a drag handle on the left, as on the phone (Mike,
-/// 7 Nov: arrows on the right didn't say "drag me").
+/// in the ordered list a drag handle on the left, as on the phone.
 private struct RunnerRow: View {
     let icon: String
     let name: String
@@ -109,7 +93,7 @@ private struct RunnerRow: View {
                 Image(systemName: "line.3.horizontal")
                     .foregroundStyle(.tertiary)
                     .tip("Drag to change the order")
-                    .accessibilityLabel("Drag to change the order")
+                    .accessibilityHidden(true)
             }
             Image(systemName: icon)
                 .foregroundStyle(.secondary)

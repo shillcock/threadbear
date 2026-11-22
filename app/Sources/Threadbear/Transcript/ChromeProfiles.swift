@@ -1,4 +1,5 @@
 import AppKit
+import ThreadbearCore
 
 /// A Chrome profile with a window open, for "Open in Chrome: convex.dev"
 /// in a web link's menu. Mike runs a Chrome window per account (personal,
@@ -78,14 +79,34 @@ enum ChromeProfiles {
     /// with `--profile-directory` hands the page to the running one and
     /// quits, which is the only way in: Chrome has no AppleScript or URL
     /// scheme for picking a profile.
-    static func open(_ url: URL, in profile: ChromeProfile) {
-        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
-            NSWorkspace.shared.open(url)
+    /// Only a web address: it goes to Chrome as an argument, so anything
+    /// else (`--some-flag`, a `file:` URL) would be Chrome's to act on.
+    @MainActor static func open(_ url: URL, in profile: ChromeProfile) {
+        guard let web = LinkPolicy.web(url) else {
+            OpenGate.openWeb(url)
             return
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-na", app.path, "--args", "--profile-directory=\(profile.directory)", url.absoluteString]
-        do { try process.run() } catch { NSWorkspace.shared.open(url) }
+        // The Chrome that's running (profiles are offered only while it
+        // is), never whichever bundle Launch Services has for Chrome's id,
+        // and only once its signature says it's Google's (Daybreak 112).
+        // Chrome kept anywhere but the Mac's app folders (~/Applications)
+        // gets the page in the default browser, as the GPUI app does.
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).lazy.compactMap(\.bundleURL).first,
+              SignedApp.installedApps.contains(where: { app.resolvingSymlinksInPath().path.hasPrefix($0) })
+        else {
+            OpenGate.openWeb(web)
+            return
+        }
+        let directory = profile.directory
+        Task.detached(priority: .userInitiated) {
+            guard let chrome = SignedApp.checked(app, SignedApp.googleChrome) else {
+                await MainActor.run { OpenGate.refuse("The Chrome that's running isn't Google's Chrome, so Threadbear didn't open the page in it.") }
+                return
+            }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-na", chrome.path, "--args", "--profile-directory=\(directory)", web.absoluteString]
+            do { try process.run() } catch { await MainActor.run { _ = OpenGate.openWeb(web) } }
+        }
     }
 }

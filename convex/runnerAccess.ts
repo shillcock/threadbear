@@ -77,6 +77,20 @@ export function mayTouch(c: Caller, existingRunnerId: string | undefined): boole
 }
 
 /**
+ * A thread id's shape: 1 to 64 letters, digits, `-` and `_` (a runner's are
+ * UUIDs). The apps put an id into a shell line (Copy debug info) and a
+ * chip's link, and the main Mac's runner into paths, so a runner key may
+ * only make rows under ids of this shape (sync.ts claimable; Daybreak 87
+ * and 102, 11 Nov 2026). The Mac, GPUI and runner sides check the same
+ * (ThreadIds.isValid, thread_link::is_thread_id, runner/src/thread-id.ts),
+ * as rows made before this are still there.
+ */
+export const THREAD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export function isThreadId(id: unknown): id is string {
+  return typeof id === 'string' && THREAD_ID.test(id);
+}
+
+/**
  * Making a row under a thread id nobody has a row for. `claimedBy` is every
  * runner that has had the id (a deleted thread's tombstone, a sidebar row);
  * `leftovers` whether anything is still stored under it (messages,
@@ -152,6 +166,7 @@ export const ACCESS: Record<string, Access> = {
   // another. A runner key's scheduler lists only its own runner.
   runnersList: 'owner',
   issueToken: 'owner',
+  issuePairingCode: 'owner',
   listTokens: 'owner',
   revokeToken: 'owner',
   appendMessages: 'own',
@@ -224,6 +239,10 @@ export const ACCESS: Record<string, Access> = {
   remoteThread: 'owner',
   queueCommand: 'owner',
   commandState: 'owner',
+  // Pictures for another runner's thread (API 63): an upload URL, and
+  // deleting ones uploaded for a command that wasn't queued.
+  pictureUploadUrl: 'owner',
+  discardPictures: 'owner',
   remoteAccounts: 'owner',
   // Full sync (API 52): a runner writes its own threads' tool output, and only
   // the main Mac's runner reads another runner's.
@@ -236,6 +255,22 @@ export const ACCESS: Record<string, Access> = {
   closeRequest: 'own',
   appendBodies: 'own',
   addHeldPicture: 'own',
+  // moves.ts (API 64): only the main Mac starts or cancels a move; each
+  // step is the move's own runner on that side, which the function checks.
+  startMove: 'owner',
+  cancelMove: 'owner',
+  moves: 'own',
+  moveInfo: 'own',
+  moveReady: 'own',
+  moveFrozen: 'own',
+  moveChunkUrl: 'own',
+  movePacked: 'own',
+  moveChunks: 'own',
+  moveClaim: 'own',
+  moveDone: 'own',
+  moveFailed: 'own',
+  // The main Mac's own uploads for a move that ended first (moves.ts).
+  moveDropChunks: 'owner',
 };
 
 // A runner name as lists show it, for a runner key's heartbeat: folded to
@@ -287,6 +322,77 @@ export function cutBytes(s: string, max: number): string {
   }
   return out;
 }
+// What another runner writes that the Mac and iPhone apps read as a time or
+// a number has to be one: their Swift stops on a date offset of "+////"
+// (a byte below "0" taken from 48) or Int(1e20), and nothing can catch
+// that (Daybreak, 7 Nov 2026). The apps check too, for rows from before.
+
+// An ISO time as toISOString writes it, or with an offset: what the Mac
+// app's ISO8601.parse reads.
+const ISO_TIME = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:([0-5]\d|60)(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)?$/;
+export function isIsoTime(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 64 && ISO_TIME.test(value);
+}
+// A thread row's times held to isIsoTime, in place: the ones it must have
+// stand in from lastActivityMs, the rest go. Android's took
+// "+999999999-12-31T23:59:59Z" and threw drawing the row (Daybreak, 11 Nov
+// 2026). On what a runner key writes, and on what phones read, for rows
+// stored before and for apps from before their own check.
+// What a phone reads is held more loosely than what a runner key writes:
+// any time inside JavaScript's own range, in toISOString's form, so the
+// owner's runner's snooze past the year 9999 ("+010000-01-01T00:00:00.000Z",
+// which it takes) still shows. Android before its own check only threw past
+// about 292 million years.
+const WIDE_ISO_TIME = /^[+-]\d{6}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{3})?Z$/;
+export function isReadableTime(value: unknown): value is string {
+  return isIsoTime(value) || (typeof value === 'string' && WIDE_ISO_TIME.test(value) && Number.isFinite(Date.parse(value)));
+}
+export function holdThreadTimes(t: Record<string, any>, ok: (value: unknown) => boolean = isIsoTime): void {
+  if (!ok(t.lastActivityAt)) {
+    const ms = t.lastActivityMs;
+    t.lastActivityAt = new Date(Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? ms : Date.now()).toISOString();
+  }
+  if (!ok(t.createdAt)) t.createdAt = t.lastActivityAt;
+  for (const f of ['snoozedUntil', 'archivedAt', 'starredAt']) if (t[f] !== undefined && !ok(t[f])) delete t[f];
+  if (t.woke && !ok(t.woke.at)) delete t.woke;
+  else if (t.woke?.since !== undefined && !ok(t.woke.since)) t.woke = { at: t.woke.at };
+}
+// A lab review's counts (rounds, a finding's id and round) are numbers a
+// client turns into an Int, and 1e20 there stopped the iPhone app on its
+// thread list, past any `try?` (Daybreak 109, 12 Nov 2026). Held to small
+// whole numbers on a runner key's write and again on every phone read, so a
+// row stored before the write was checked never reaches a phone that
+// converts unchecked: a bad count becomes 1, a finding with no real id goes.
+export function holdReviewNumbers(t: Record<string, any>): void {
+  const r = t.review;
+  if (!r || typeof r !== 'object') return;
+  const count = (n: unknown) => (wholeIn(n, 1_000_000) ? n : undefined);
+  t.review = {
+    ...r,
+    rounds: count(r.rounds) ?? 1,
+    findings: Array.isArray(r.findings) ? r.findings.filter((f: any) => count(f?.id) !== undefined).map((f: any) => ({ ...f, round: count(f.round) ?? 1 })) : [],
+  };
+}
+// A whole number from 0 to `most`.
+export function wholeIn(value: unknown, most: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= most;
+}
+// The most each machine figure can be (sync:setRunnerStats), as the Mac
+// app's RunnerMachineStats.Limits has them.
+export const STATS_MOST = { cpuPercent: 100, cores: 1_000_000, memUsed: 1e18, memTotal: 1e18, diskFree: 1e18, diskTotal: 1e18, load1: 1_000_000, uptimeSec: 3.2e10 } as const;
+// What's wrong with a machine's figures, or undefined: sync:setRunnerStats
+// refuses them from any key, as a real machine never reports one.
+export function badRunnerStats(stats: Record<string, unknown>): string | undefined {
+  for (const [field, most] of Object.entries(STATS_MOST)) {
+    const value = stats[field];
+    if (value === undefined && field === 'load1') continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > most || (field === 'cores' && !Number.isInteger(value))) {
+      return `stats.${field} must be a ${field === 'cores' ? 'whole ' : ''}number from 0 to ${most}`;
+    }
+  }
+  return undefined;
+}
+
 // A runner key's schedule ids are what the runner makes (crypto.randomUUID),
 // so none can carry text a terminal would run when an audit lists it.
 export const SCHEDULE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

@@ -12,9 +12,9 @@ struct PanePreview: Equatable {
         case page(URL)
         /// Words selected in the transcript, explained (`explainers`).
         case explain
-        /// A file on the Mac another runner's thread is on, being fetched
-        /// (`files.read`), or why it couldn't be. Once it's here the
-        /// preview becomes `.file` of this Mac's copy.
+        /// A file on the Mac another runner's thread is on, with why it
+        /// can't be shown here (RemoteFiles.swift). Nil `failed` shows a
+        /// spinner, which nothing asks for now.
         case remote(path: String, failed: String?)
     }
 
@@ -27,12 +27,9 @@ struct PanePreview: Equatable {
     var opened = 0
     /// A text file with its raw text up for editing (TextFileView).
     var editing = false
-    /// "bruce": a copy of a file on another runner's Mac. It isn't edited
-    /// here (the edit would only change this Mac's copy) or shown in the
-    /// Finder (the copy lives in a cache).
+    /// "bruce": a file or folder on another runner's Mac, which isn't
+    /// edited here or shown in the Finder.
     var away: String?
-    /// That runner sent only the start of it (over the size cap).
-    var cut = false
     /// What Back goes through before the section: the folders and files
     /// Mike came through in the browser, last one nearest. Empty for
     /// anything opened from outside it.
@@ -49,6 +46,30 @@ struct PanePreview: Equatable {
     var folderPath: String? {
         if case .folder(let path) = target { return path }
         return nil
+    }
+
+    /// The file or folder it shows, by its own path. Nil for a page or an
+    /// explanation.
+    var shownPath: String? {
+        switch target {
+        case .file(let path), .folder(let path), .remote(let path, _): path
+        case .page, .explain: nil
+        }
+    }
+
+    /// The pane bar's title: a file's or folder's own name, whatever the
+    /// link to it said (David, 9 Nov).
+    var barTitle: String {
+        guard let path = shownPath else { return title }
+        let name = (path as NSString).lastPathComponent
+        return name.isEmpty ? title : name
+    }
+
+    /// Hovering the bar's title: the full path, and the Mac it's on when
+    /// that isn't this one.
+    var barTip: String? {
+        guard let path = shownPath else { return nil }
+        return away.map { "\(path) on \($0)" } ?? path
     }
 
     /// What Open hands to the default app or browser. Another Mac's folder
@@ -92,21 +113,22 @@ extension AppModel {
         }
     }
 
-    private func fetchHighlights(_ threadId: String) async {
-        guard let client = client(for: threadId) else { return }
+    /// Whether it got them.
+    @discardableResult
+    func fetchHighlights(_ threadId: String) async -> Bool {
+        guard let client = client(for: threadId) else { return false }
         do {
             let fresh = try await client.threadHighlights(threadId: threadId)
             if highlights[threadId] != fresh { highlights[threadId] = fresh }
-            if let pin = highlightAutoShow.receive(fresh, threadId: threadId), let thread = threads[threadId] {
-                // The agent asked to show Mike this (`pin` with `show`):
-                // open it in the pane, as long as he's on that thread.
-                if selection == threadId { open(pin, in: thread, external: false) }
-            }
+            // A pin the agent asked to show comes up through the thread's
+            // panelRequest (PanelRequestModel), not from here.
+            return true
         } catch RPCError.server(let code, _) where code == RPCError.methodNotFound {
             highlightsUnsupported = true
         } catch {
             AppLog.write("rpc", "threads.highlights failed: \(error.localizedDescription)")
         }
+        return false
     }
 
     /// Takes a highlight off for good. It goes from the list straight away;
@@ -129,14 +151,21 @@ extension AppModel {
     /// A click on a highlight: a file previews in the pane (a project file
     /// opens in its app), a page goes where "Default" says (openLink).
     /// `external` is Open in the context menu: always the default app or
-    /// browser.
-    func open(_ highlight: Highlight, in thread: ThreadSummary, external: Bool) {
+    /// browser. `shownByAgent`: a pin with `show` coming up by itself,
+    /// which only ever goes to the pane or the browser, never another app.
+    func open(_ highlight: Highlight, in thread: ThreadSummary, external: Bool, shownByAgent: Bool = false) {
         if let path = highlight.path, thread.isRemote {
-            // On that Mac: fetched, then its copy here is used.
-            openRemoteFile(URL(fileURLWithPath: path), external ? .app : .panel, in: thread, title: highlight.title)
+            // On that Mac: the pane or the banner says so.
+            openRemoteFile(URL(fileURLWithPath: path), external && !shownByAgent ? .app : .panel, in: thread, title: highlight.title)
         } else if let path = highlight.path {
-            if external || FileLinkAction.opensInItsApp(path) { openExternally(URL(fileURLWithPath: path)) } else { preview(path: path, title: highlight.title, in: thread) }
+            if !shownByAgent, external || FileLinkAction.opensInItsApp(path) { openExternally(URL(fileURLWithPath: path)) } else { preview(path: path, title: highlight.title, in: thread) }
         } else if let url = highlight.link {
+            if shownByAgent {
+                // A page where Default says, as a click would; a file in
+                // the pane; another app's link not by itself at all.
+                if url.isFileURL { preview(path: url.path, title: highlight.title, in: thread) } else if LinkPolicy.web(url) != nil { openLink(url, title: highlight.title, in: thread) }
+                return
+            }
             openLink(url, title: highlight.title, in: thread, external: external)
         }
     }
@@ -158,6 +187,17 @@ extension AppModel {
         }
     }
 
+    /// A link off a patch's url panel to another site: where Default says,
+    /// as a highlight's would, but in the panel it's over that panel, so
+    /// Back comes back to the patch's page.
+    func openLink(_ url: URL, overPanel panelId: String, in thread: ThreadSummary) {
+        if PreviewRules.isWebPage(url), WebLinkAction.click == .panel {
+            show(PanePreview(target: .page(url), title: HighlightText.address(url.absoluteString), from: .panel(panelId)), in: thread.id)
+        } else {
+            openWebPage(url)
+        }
+    }
+
     /// A web page in the browser, unless an agent already has it open in
     /// Chrome through BrowserBear: then that tab comes to Mike instead of
     /// a second one opening (BrowserBear.swift).
@@ -174,13 +214,6 @@ extension AppModel {
         show(PanePreview(target: target, title: title ?? (path as NSString).lastPathComponent, from: paneSection(for: thread)), in: thread.id)
     }
 
-    /// A ```mermaid or ```html box opened beside its thread: the page the
-    /// app wrote for it on this Mac, whichever runner the thread is on.
-    func previewRichBlock(_ file: URL, title: String) {
-        guard let thread = selectedThread, openProjectId == nil else { return }
-        show(PanePreview(target: .file(file.path), title: title, from: paneSection(for: thread)), in: thread.id)
-    }
-
     func preview(page url: URL, title: String, in thread: ThreadSummary) {
         show(PanePreview(target: .page(url), title: title, from: paneSection(for: thread)), in: thread.id)
     }
@@ -188,6 +221,11 @@ extension AppModel {
     func show(_ preview: PanePreview, in threadId: String) {
         var preview = preview
         preview.opened = (panePreview[threadId]?.opened ?? 0) + 1
+        // A Markdown file opens as its bar's menu last left it (MarkdownView).
+        if preview.away == nil, let path = preview.fileURL?.path, MarkdownView.opensRaw(path: path),
+           TextFileView.shows(path), TextFileView.canEdit(path) {
+            preview.editing = true
+        }
         panePreview[threadId] = preview
         // Over the section it's from, opening that if it's closed.
         showPane(preview.from)
@@ -268,23 +306,38 @@ extension AppModel {
         return back + [current]
     }
 
+    /// A file in its app or a link where it goes, through OpenGate: a
+    /// program asks first (and never opens from another Mac's copy), a
+    /// link that isn't a web page asks before starting its app.
     func openExternally(_ url: URL) {
-        // A page's `?clean&s=45` would be dropped on the way to the browser
-        // (macOS passes a file URL on without them), so the page goes by a
-        // little one that forwards to it, opened in the same app.
-        if url.isFileURL, url.query != nil || url.fragment != nil,
-           PreviewRules.viewer(forPath: url.path) == .web,
-           let app = NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: url.path)) {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Threadbear-links", isDirectory: true)
-            let page = folder.appendingPathComponent(UUID().uuidString + ".html")
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try FilePathRefs.forwardingPage(to: url).write(to: page, atomically: true, encoding: .utf8)
-                NSWorkspace.shared.open([page], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
-                return
-            } catch {}
+        if url.isFileURL { OpenGate.openFile(url) } else { OpenGate.openLink(url) }
+    }
+
+    /// A file a thread's runner named (a patch's file, an edited file) in
+    /// its app: this Mac's own. Never the file here that has another Mac's
+    /// path.
+    func openFile(_ path: String, of thread: ThreadSummary) {
+        if thread.isRemote {
+            openRemoteFile(URL(fileURLWithPath: path), .app, in: thread)
+        } else {
+            openExternally(URL(fileURLWithPath: path))
         }
-        NSWorkspace.shared.open(url)
+    }
+
+    /// The thread a transcript link was followed in (`linkThreadId`), else
+    /// the selected one.
+    var linkThread: ThreadSummary? {
+        linkThreadId.flatMap { threads[$0] } ?? selectedThread
+    }
+
+    /// The file on this Mac that dragging, Quick Look or a hover card may
+    /// use for a link in `thread`: the file itself for this Mac's thread,
+    /// nil for another Mac's. Never the other Mac's path read as this
+    /// Mac's, which named a file here that the drag then handed out
+    /// (Daybreak, 7 Nov).
+    func localCopy(of url: URL, in thread: ThreadSummary?) -> URL? {
+        guard url.isFileURL else { return url }
+        return thread?.isRemote == true ? nil : url
     }
 
     func revealInFinder(_ path: String) {
@@ -295,7 +348,7 @@ extension AppModel {
     /// its right-click menu (FileLinkAction.click); ⌘-click and a project
     /// file open in the file's own app (FileLinkAction.forClick).
     func openTranscriptFileLink(_ url: URL, commandKey: Bool) -> Bool {
-        openTranscriptFile(url, FileLinkAction.forClick(on: url.path, commandKey: commandKey, remote: selectedThread?.isRemote == true))
+        openTranscriptFile(url, FileLinkAction.forClick(on: url.path, commandKey: commandKey, remote: linkThread?.isRemote == true))
     }
 
     /// `url` is a file URL, perhaps with a `?query` or `#fragment` for the
@@ -303,8 +356,13 @@ extension AppModel {
     /// browser keeps.
     @discardableResult
     func openTranscriptFile(_ url: URL, _ action: FileLinkAction) -> Bool {
-        if let thread = selectedThread, thread.isRemote {
-            openRemoteFile(url, action, in: thread)
+        // The thread the link is in, all the way through: a thread open in
+        // a panel isn't the selected one, whose pane isn't its (Codex review).
+        let thread = linkThread
+        let inPane = thread != nil && thread?.id == selection && openProjectId == nil
+        if let thread, thread.isRemote {
+            // Its own pane only when it's the one showing; else its app.
+            openRemoteFile(url, inPane || action == .finder ? action : .app, in: thread)
             return true
         }
         let path = url.path
@@ -312,8 +370,9 @@ extension AppModel {
         if action == .automatic { action = PreviewRules.previewsInPane(transcriptLink: url) || FolderListing.isBrowsable(path) ? .panel : .app }
         switch action {
         case .panel:
-            // The pane belongs to a thread; on a project page there's none.
-            guard let thread = selectedThread, openProjectId == nil else {
+            // The pane belongs to a thread; on a project page there's none,
+            // and a thread open in a panel has none showing.
+            guard let thread, inPane else {
                 openExternally(url)
                 return true
             }
@@ -351,7 +410,7 @@ extension AppModel {
     func transcriptLinkFile(_ url: URL) -> URL? {
         if url.isFileURL { return url }
         guard let text = FilePathRefs.text(of: url) else { return nil }
-        let thread = selectedThread
+        let thread = linkThread
         let known = thread.flatMap { loadedSession($0.id) }.map { FilePathRefs.toolPaths($0.model.items) } ?? []
         // Another runner's paths are that Mac's, so nothing is looked for
         // here: the path as written, or from the thread's folder there,

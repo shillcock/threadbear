@@ -7,8 +7,9 @@ import ThreadbearCore
 
 /// The transcript table. Owns Quick Look control for image clicks and the
 /// row context menu.
-final class TranscriptTableView: NSTableView {
+final class TranscriptTableView: NSTableView, TranscriptThreadHost {
     weak var controller: TranscriptController?
+    var hostedThreadId: String? { controller?.session?.threadId }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
@@ -42,6 +43,17 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
         return app.remoteImages(for: thread)
     }
 
+    var linkThreadId: String? { session?.threadId }
+
+    /// Pictures in the words are read from this Mac only for this Mac's
+    /// own thread (MarkdownRenderer.localPictures). A thread the app
+    /// doesn't list as another runner's is this Mac's: its events come
+    /// from this Mac's runner.
+    var localPictures: Bool {
+        guard let session, let app = session.app else { return true }
+        return !app.isRemote(session.threadId)
+    }
+
     nonisolated static let renders = RenderCache()
 
     /// Overlay scrollers whatever the system setting, so the reading
@@ -53,6 +65,9 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// The box drops on this transcript go to (ComposerDropView).
     weak var composerHandle: ComposerHandle?
     private(set) weak var session: ThreadSession?
+    /// The last message that rose: a batch that moves it doesn't lift it
+    /// again, and the real row that replaces it carries on from here.
+    private var lifting: (rowId: String, text: String, begun: CFTimeInterval)?
     private(set) var width: CGFloat = 0
     private var deferred = Set<String>()
     private var deferredTimer: Timer?
@@ -132,6 +147,7 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
     @objc private func buttonsChanged() {
         guard !buttonsPending else { return }
         buttonsPending = true
+        composerCard?.buttonsChanged()
         rerender { [weak self] in self?.buttonsPending = false } where: { RenderCache.holdsButtons($0) }
     }
 
@@ -284,7 +300,7 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
         // Only diff rows have more lines to show; skipping the lookup keeps
         // a full reload's height pass free of a string per row.
         let showAll = row.kind == .diff && session?.expanded.contains(DiffPreview.allKey(row.id)) == true
-        return Self.renders.render(row, expanded: isExpanded(row), showAll: showAll, width: width)
+        return Self.renders.render(row, expanded: isExpanded(row), showAll: showAll, width: width, localPictures: localPictures)
     }
 
     /// Item rows keep their open state in the session; groups and changes
@@ -311,6 +327,15 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+    func claimWakeUp(rowId: String) -> Bool {
+        guard let session, session.wakeUpPending else { return false }
+        // An older thread's older wake note can come on screen first.
+        let newest = (0..<session.displayCount).reversed().lazy.map { session.displayRow($0) }.first { $0.content.isWakeNote }
+        guard newest?.id == rowId else { return false }
+        session.wakeUpPending = false
+        return true
+    }
 
     func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
         for case let cell as RowCellView in rowView.subviews { cell.releaseContent() }
@@ -418,6 +443,34 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
             // Rows above the anchor can change height (a tool result landing);
             // keep what the user is reading where it was.
             scroll(toRow: index, offset: anchor.offset)
+        }
+        if wasPinned { liftSent(inserted) }
+    }
+
+    /// A message Mike's just sent rises the last of the way from the
+    /// composer's edge (`SendLift`), rather than appearing above it. Only
+    /// when the table was at the bottom, where it's seen and where it isn't
+    /// about to be scrolled to. Goes on the cell's layer once, so the render
+    /// server runs it, and never touches the scroll: that's already pinned.
+    ///
+    /// A runner that answers quickly replaces the faded row with the real
+    /// one while it's still rising, often in the same frame, in a cell of
+    /// its own. That cell picks the rise up from where it had got to, or a
+    /// quick runner would mean no lift at all.
+    private func liftSent(_ inserted: IndexSet) {
+        for index in inserted {
+            guard let row = row(at: index), case .user(let message) = row.content else { continue }
+            let begun: CFTimeInterval?
+            if SendLift.rises(row), row.id != lifting?.rowId {
+                begun = nil
+                lifting = (row.id, message.text, CACurrentMediaTime())
+            } else if message.pending == nil, let lifting, lifting.text == message.text, CACurrentMediaTime() - lifting.begun < SendLift.firstFrame + SendLift.duration {
+                begun = lifting.begun
+            } else {
+                continue
+            }
+            guard let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: true) else { continue }
+            SendLift.lift(cell, begun: begun)
         }
     }
 
@@ -732,7 +785,7 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
             let margin = 60
             measured = max(0, visibleRange.lowerBound - margin)..<min(count, visibleRange.upperBound + margin)
         }
-        Self.renders.prepare(measured.map { session.displayRow($0) }, expanded: session.expanded, width: width)
+        Self.renders.prepare(measured.map { session.displayRow($0) }, expanded: session.expanded, width: width, localPictures: localPictures)
         tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: measured))
         for index in visibleRange {
             if let row = row(at: index) { refreshCell(at: index, row: row) }
@@ -759,7 +812,7 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
         let measured = count <= Self.syncRemeasureLimit
             ? 0..<count
             : max(0, visible.location - margin)..<min(count, visible.location + visible.length + margin)
-        Self.renders.prepare(measured.map { session.displayRow($0) }, expanded: session.expanded, width: width)
+        Self.renders.prepare(measured.map { session.displayRow($0) }, expanded: session.expanded, width: width, localPictures: localPictures)
         NSAnimationContext.beginGrouping()
         NSAnimationContext.current.duration = 0
         tableView.reloadData()
@@ -777,8 +830,9 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
             let zoom = TypeScale.percent
             let rows = (0..<session.displayCount).map { session.displayRow($0) }
             let expanded = session.expanded
+            let localPictures = self.localPictures
             await Task.detached(priority: .userInitiated) {
-                TranscriptController.renders.prepare(rows, expanded: expanded, width: width)
+                TranscriptController.renders.prepare(rows, expanded: expanded, width: width, localPictures: localPictures)
             }.value
             guard !Task.isCancelled, self.session === session, self.width == width, TypeScale.percent == zoom else { return }
             let memory = self.captureMemory()
@@ -858,10 +912,16 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     func isAnswering(_ approvalId: String) -> Bool { session?.answering.contains(approvalId) == true }
 
+    func untickedCalls(_ approvalId: String) -> Set<String> { session?.untickedCalls[approvalId] ?? [] }
+
+    func toggleQueuedCall(approvalId: String, itemId: String) {
+        session?.toggleQueuedCall(approvalId: approvalId, itemId: itemId)
+    }
+
     /// Lays out an approval or question card again as its answer goes
     /// (ThreadSession.answering). Its height doesn't change.
     func refreshCard(_ approvalId: String) {
-        for id in ["ap:" + approvalId, "q:" + approvalId] {
+        for id in ["ap:" + approvalId, "q:" + approvalId, "pl:" + approvalId] {
             if let index = session?.displayIndex(of: id), let row = row(at: index) { refreshCell(at: index, row: row) }
         }
     }
@@ -924,14 +984,8 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func askPicturesAllowed(_ card: AsksCard) -> Bool {
-        guard let session, let app = session.app, let thread = app.threads[session.threadId], thread.asksSeq == card.seq else { return false }
-        // A picture this Mac's runner keeps would be a path another
-        // runner hasn't got (as in the composer).
-        if let name = app.runnerName(of: thread) {
-            app.errorMessage = "Pictures can't go to \(name) from this Mac yet."
-            return false
-        }
-        return true
+        guard let session, let app = session.app, let thread = app.threads[session.threadId] else { return false }
+        return thread.asksSeq == card.seq
     }
 
     func askImportPicture(_ card: AsksCard, url: URL) async -> ImageRef? {
@@ -978,10 +1032,19 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
         if composerCard?.page != next, composerCard?.showAsk(next) == true {
             app.focusComposer(thread.id)
         } else {
+            #if DEBUG
+            Self.returnBeeps += 1
+            #endif
             NSSound.beep()
         }
         return true
     }
+
+    #if DEBUG
+    /// The beeps when Return has nowhere to go on the card, for the
+    /// automation's `beeps` (a script can't hear one).
+    nonisolated(unsafe) static var returnBeeps = 0
+    #endif
 
     /// Puts the cursor in ask `ask`'s Something else box on the card from `seq`.
     /// The open card is in the composer (ComposerCard).
@@ -1017,6 +1080,9 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
             app.toggleCardCollapsed(threadId: thread.id, seq: card.seq)
             return
         }
+        // The composer stops clicks reaching the card during a move; this is
+        // for anything else pressing it, as an answer now would miss the move.
+        if thread.moving?.ended == false { return }
         if action.hasPrefix("next:") {
             guard card.isOpen, let n = Int(action.dropFirst(5)), card.next.indices.contains(n) else { return }
             app.toggleFollowUp(threadId: thread.id, card: card, index: n)
@@ -1043,6 +1109,9 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
             else if n != Decisions.ownAnswer, let now = app.threads[thread.id], app.picks(for: now)[index] == n {
                 composerCard?.pagePast(index)
             }
+        case "run":
+            guard thread.asksSeq == card.seq, let id = ask.run?.buttonId else { return }
+            app.pressRunButton(id, threadId: thread.id)
         case "link":
             guard ask.links.indices.contains(n), let url = ask.links[n].target else { return }
             if WorkLinks.reviewId(of: url) != nil { return openReviewLink(url) }
@@ -1065,8 +1134,13 @@ final class TranscriptController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// The pencil by one of Mike's messages: its text and pictures go into
     /// the composer, and sending replaces it (docs/protocol.md, "Editing a
     /// message").
+    var canGoBack: Bool {
+        guard let session, let thread = session.app?.threads[session.threadId] else { return true }
+        return Providers.info(thread.provider).rewind
+    }
+
     func editMessage(rowId: String) {
-        guard let session, let app = session.app,
+        guard canGoBack, let session, let app = session.app,
               case .user(let message)? = session.model.item(id: rowId)?.content, message.editable,
               let row = session.model.item(id: rowId) else { return }
         app.startEditing(threadId: session.threadId, seq: row.seq, text: message.text, images: message.images)
@@ -1124,9 +1198,14 @@ final class TranscriptHost: ComposerDropView {
             // Nothing inside the transcript registers for drags (its text is
             // read-only), so a file over any of it ends up here.
             registerForDraggedTypes(ComposerTextView.droppedTypes)
+            Self.live.add(self)
             claim()
         }
     }
+
+    /// Every non-ghost host, so one leaving the window can pass the scroll
+    /// view on (viewDidMoveToWindow).
+    private static let live = NSHashTable<TranscriptHost>.weakObjects()
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been used") }
 
@@ -1151,6 +1230,20 @@ final class TranscriptHost: ComposerDropView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { claim() }
+        if window != nil {
+            claim()
+            return
+        }
+        // Leaving the window with the scroll view: give it to another host of
+        // the same transcript that's still on screen. Closing the Terminal
+        // (⌘J) rebuilds the dock, and the outgoing host, updated once more
+        // before it went, took the scroll view back from the new one and
+        // carried it out of the window, leaving the thread blank until
+        // something updated the new host (switching threads did) (11 Nov).
+        guard !ghost, controller.scrollView.superview === self else { return }
+        for host in Self.live.allObjects where host !== self && host.controller === controller && !host.ghost && host.window != nil {
+            host.claim()
+            return
+        }
     }
 }

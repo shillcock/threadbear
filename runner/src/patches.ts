@@ -58,10 +58,11 @@ import { LIMITS } from './protocol.ts';
 import { imageRefFor } from './media.ts';
 import { FolderCache } from './folder-cache.ts';
 import { hasLineBreak, stripEnvComment } from './linear-text.ts';
-import { automaticCommand, liveCommandProblem, TRUST_ALL, unhashedFiles, worktreeOf, type PatchGate } from './patch-trust.ts';
+import { actionCommandProblem, automaticCommand, liveCommandProblem, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
 import { verifiedUrl } from './verified-imports.ts';
 import { inBackground } from './background.ts';
-import { CUT_LOOKAHEAD, dropPartialEnd, safeEnd } from './safe-cut.ts';
+import { CUT_LOOKAHEAD, safeEnd, safeEndOfPartial } from './safe-cut.ts';
+import { groupAlive, killGroup } from './proc.ts';
 
 export const CONVEX_DASHBOARD = 'https://dashboard.convex.dev';
 // `npx convex dev` on an anonymous (no account) deployment serves the
@@ -89,9 +90,13 @@ type LoadedPatch = { info: PatchInfo; panels: Panel[]; actions: Action[]; hooks:
 // built in, so a fresh worktree builds from cold. With `keep`, an archived
 // thread's worktree is set aside, those folders and all, for the next
 // thread rather than removed (worktrees.ts, "spares").
-// `setupRun` is `setup` as it runs, for a patch trusted by its hash
-// (bindAutomatic); absent, `setup` runs as written.
-export type WorktreeConfig = { setup?: string; check?: string; keep?: string[]; setupRun?: string };
+// `teardown` runs in the worktree's root when its thread is archived or
+// deleted, before the cleanup, landed or not: for what setup made outside
+// the folder (a Convex deployment per worktree, elie-h's fork, 6 Nov), as a
+// branch landed by a squashed PR never counts as merged here.
+// `setupRun` and `teardownRun` are `setup` and `teardown` as they run, for
+// a patch trusted by its hash (bindAutomatic); absent, they run as written.
+export type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string };
 
 // A folder of one of the thread's projects.
 export type ProjectFolder = { folder: string; projectId: string };
@@ -205,7 +210,7 @@ function placeTool(loaded: LoadedPatch, cwd: string, home: string, roots: Projec
 // thread in a worktree, a project folder in that repo's main checkout is
 // read from the worktree's copy: the main checkout is the same repo on
 // another branch, and loading both showed every chip twice (30 Oct).
-function projectRoots(cwd: string, projectFolders: ProjectFolder[]): ProjectFolder[] {
+export function projectRoots(cwd: string, projectFolders: ProjectFolder[]): ProjectFolder[] {
   const own = path.resolve(cwd);
   const worktree = projectFolders.length > 0 ? worktreeOf(own) : undefined;
   const out: ProjectFolder[] = [];
@@ -417,7 +422,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
 }
 
 // The patch version each bound automatic command (a hook's `exec`, a
-// setup's `setupRun`) was approved by, so the runner can check the patch
+// setup's `setupRun`, a teardown's `teardownRun`) was approved by, so the runner can check the patch
 // still hashes to it just before running it: a script runs from the
 // folder, not from the bytes that were hashed.
 const boundBy = new Map<string, { file: string; hash: string }>();
@@ -435,11 +440,48 @@ export function automaticTrust(run: string): { file: string; hash: string } | un
 type LiveBinding = { folder: string; files: string[]; blocked?: Record<string, string>; hash: string; tool: boolean };
 const liveBindings = new Map<string, LiveBinding>();
 
+// The patch version a trusted-by-hash patch's command action was approved
+// by. On the action itself, as an action outlives its patch's next look (a
+// thread's patch set is cached), and that look can drop what's kept by file.
+// A symbol, as this is the runner's and not the protocol's: copying an
+// action keeps it (`{...a}`), and JSON leaves it out. runAction refuses a
+// project patch's command without one (actionRunProblem).
+const ACTION_TRUST = Symbol('actionTrust');
+type BoundAction = Action & { [ACTION_TRUST]?: { file: string; hash: string } };
+
+// Why an action of a trusted-by-hash patch mustn't run now, or undefined
+// when it may: what the hash covered may have changed since the patch was
+// last looked at, and an action runs from the folder, not from the bytes
+// that were hashed, so the patch is hashed afresh as the action starts, as
+// for a hook (Daybreak, 7 Nov). `loadsUnhashed`: whether this patch runs
+// whatever it holds (home's, Threadbear's own), which has no hash to check.
+export function actionRunProblem(action: Action, info: PatchInfo | undefined, verify: (file: string, hash: string) => boolean, loadsUnhashed: (patchesDir: string) => boolean): string | undefined {
+  if (action.kind !== 'command') return undefined;
+  const by = (action as BoundAction)[ACTION_TRUST];
+  if (!by) {
+    const open = !info?.file || info.source !== 'project' || loadsUnhashed(path.dirname(info.file));
+    return open ? undefined : "patch trust has no version of its patch to check it against.";
+  }
+  const bound = liveBindings.get(by.file);
+  if (!bound || bound.hash !== by.hash || !verify(by.file, by.hash)) return 'its patch, or a file it runs, changed since it was trusted.';
+  // A tool patch runs in the folder it applies in, and is checked from both,
+  // as a live command is (liveSh).
+  const command = action.command ?? '';
+  for (const dir of new Set([action.folder ?? bound.folder, bound.folder])) {
+    const problem = actionCommandProblem(command, dir, bound.files, bound.blocked);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
 // A trusted-by-hash patch's commands that run by themselves (its hooks and
-// worktree setup) as they'll run: each must be one hashed script and plain
-// words (automaticCommand), or the whole patch is refused with why, as a
-// patch whose code can't all be checked is. A copy, as `loaded` is cached.
-// Actions aren't held to it: one runs only when it's pressed.
+// worktree setup and teardown) as they'll run: each must be one hashed
+// script and plain words (automaticCommand), or the whole patch is refused
+// with why, as a patch whose code can't all be checked is. A copy, as
+// `loaded` is cached.
+// Actions aren't held to it, as one runs only when it's pressed, but what
+// each runs must be followable and hashed (actionCommandProblem), checked
+// again when it's pressed (actionRunProblem).
 function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], blocked?: Record<string, string>, hash?: string): LoadedPatch {
   liveBindings.delete(file);
   if (loaded.info.error) return loaded;
@@ -459,16 +501,15 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     hooks.push({ ...hook, exec: note(bound.run) });
   }
   // Actions run from the folder holding .threadbear/, where their commands
-  // were followed for the hash from, and one worked out in code mustn't
-  // reach a file the hash didn't cover.
-  const actions: Action[] = [];
+  // were followed for the hash from. One whose command reaches a file the
+  // hash didn't cover (it's worked out in code), or that can't be followed
+  // all the way, can't be vouched for, so it refuses the patch as a hook does.
+  const actions: BoundAction[] = [];
   for (const action of loaded.actions) {
     if (action.kind === 'command' && action.command) {
-      const missed = unhashedFiles(action.command, folder, [file, ...files]);
-      if (missed.length) {
-        return refuse(`action "${action.title}"`, `runs ${missed[0]}, which patch trust didn't hash: write the command in the patch as plain text, so trusting the patch covers what it runs.`);
-      }
-      actions.push({ ...action, folder: action.folder ?? fs.realpathSync(folder) });
+      const problem = actionCommandProblem(action.command, folder, [file, fs.realpathSync(file), ...files], blocked);
+      if (problem) return refuse(`action "${action.title}"`, problem);
+      actions.push({ ...action, folder: action.folder ?? fs.realpathSync(folder), ...(hash ? { [ACTION_TRUST]: { file, hash } } : {}) });
     } else actions.push(action);
   }
   let worktree = loaded.worktree;
@@ -476,6 +517,12 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     const bound = automaticCommand(worktree.setup, folder, files, blocked);
     if ('problem' in bound) return refuse('worktree setup', bound.problem);
     worktree = { ...worktree, setupRun: note(bound.run) };
+  }
+  // Held to the same: it runs by itself too, as the thread is archived.
+  if (worktree?.teardown) {
+    const bound = automaticCommand(worktree.teardown, folder, files, blocked);
+    if ('problem' in bound) return refuse('worktree teardown', bound.problem);
+    worktree = { ...worktree, teardownRun: note(bound.run) };
   }
   return { ...loaded, actions, hooks, ...(worktree ? { worktree } : {}) };
 }
@@ -505,26 +552,26 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
     }
     appliesTo = list.map((g: string) => g.trim());
   }
-  // The when, badge and summary functions of the file's actions and panels,
-  // kept aside (see liveFunctions) once the whole file has passed. Only
-  // panels have a summary.
+  // The when, badge, label and summary functions of the file's actions and
+  // panels, kept aside (see liveFunctions) once the whole file has passed.
+  // Only actions have a label and only panels a summary.
   const live: [string, LiveFunctions][] = [];
-  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; summary?: unknown }, itemId: string): string | undefined => {
+  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; label?: unknown; summary?: unknown }, itemId: string): string | undefined => {
     const fns: LiveFunctions = {};
-    for (const key of kind === 'panels' ? (['when', 'badge', 'summary'] as const) : (['when', 'badge'] as const)) {
+    for (const key of kind === 'panels' ? (['when', 'badge', 'summary'] as const) : (['when', 'badge', 'label'] as const)) {
       if (raw[key] === undefined) continue;
       if (typeof raw[key] !== 'function') return `${kind}[${i}] ("${title}") has a ${key} that isn't a function.`;
       fns[key] = raw[key] as LiveFunction;
     }
-    if (fns.when || fns.badge || fns.summary) live.push([itemId.slice(id.length), fns]);
+    if (fns.when || fns.badge || fns.label || fns.summary) live.push([itemId.slice(id.length), fns]);
     return undefined;
   };
   let worktree: WorktreeConfig | undefined;
   if (v.worktree !== undefined) {
-    const w = v.worktree as { setup?: unknown; check?: unknown; keep?: unknown };
+    const w = v.worktree as { setup?: unknown; check?: unknown; teardown?: unknown; keep?: unknown };
     if (!w || typeof w !== 'object' || Array.isArray(w)) return problem('worktree should be an object with setup and/or check.');
     worktree = {};
-    for (const key of ['setup', 'check'] as const) {
+    for (const key of ['setup', 'check', 'teardown'] as const) {
       if (w[key] === undefined) continue;
       if (typeof w[key] !== 'string' || !w[key].trim()) return problem(`worktree.${key} should be a command.`);
       worktree[key] = w[key];
@@ -544,7 +591,7 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
   if (v.actions !== undefined) {
     if (!Array.isArray(v.actions)) return problem('actions should be an array.');
     for (const [i, raw] of v.actions.entries()) {
-      const a = raw as { title?: unknown; run?: unknown; prompt?: unknown; url?: unknown; note?: unknown; icon?: unknown; when?: unknown; badge?: unknown };
+      const a = raw as { title?: unknown; run?: unknown; prompt?: unknown; url?: unknown; note?: unknown; icon?: unknown; when?: unknown; badge?: unknown; label?: unknown };
       if (!a || typeof a !== 'object' || typeof a.title !== 'string' || !a.title.trim()) return problem(`actions[${i}] needs a title.`);
       const run = typeof a.run === 'string' && a.run.trim() ? a.run : undefined;
       const prompt = typeof a.prompt === 'string' && a.prompt.trim() ? a.prompt : undefined;
@@ -622,6 +669,15 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
   if (worktree) loaded.worktree = worktree;
   if (appliesTo) loaded.appliesTo = appliesTo;
   return loaded;
+}
+
+// A url panel's `{threadId}` filled in with the thread it's beside, so a
+// patch's page can tell which thread it's in (its "Ask in this thread",
+// say). Done as the summary is made, as the set is shared by every
+// thread in the folder.
+export function withThreadId(panels: Panel[], threadId: string): Panel[] {
+  if (!panels.some((p) => p.url?.includes('{threadId}'))) return panels;
+  return panels.map((p) => (p.url?.includes('{threadId}') ? { ...p, url: p.url.replaceAll('{threadId}', encodeURIComponent(threadId)) } : p));
 }
 
 // An action's url, normalised, if it's an http or https page; null if not.
@@ -723,9 +779,14 @@ export function slug(title: string): string {
     .replace(/^-+|-+$/g, '') || 'untitled';
 }
 
+// At most ERROR_LINE_CHARS: it goes to clients as a panel's note or a
+// patch's liveError, and a function can throw anything (a command's 12 MB
+// last line, Codex's review of the 16 MB sh cap, 13 Nov).
+const ERROR_LINE_CHARS = 500;
 function firstLine(e: unknown): string {
   const text = String((e as Error)?.message ?? e);
-  return text.split('\n').find((l) => l.trim()) ?? 'Unknown error';
+  const line = text.split('\n').find((l) => l.trim()) ?? 'Unknown error';
+  return line.length > ERROR_LINE_CHARS ? `${line.slice(0, ERROR_LINE_CHARS)}…` : line;
 }
 
 // The built-in set alone, synchronous: what the first summary of a thread
@@ -904,6 +965,7 @@ export type PanelRender = { image?: ImageRef; items?: PanelItem[]; note?: string
 export type LiveContext = {
   cwd: string;
   threadId: string;
+  thread?: PatchThread;
   run: (command: string, cwd: string) => Promise<CommandOutcome>;
   verify?: (file: string, hash: string) => boolean;
   timeoutMs?: number;
@@ -913,6 +975,22 @@ export type LiveContext = {
 // patch's checks are its own, so its refusals don't reach another's.
 // `close`: the function's call is over (it returned, threw or timed
 // out); a command it starts after that isn't run.
+// How much of a command's output a patch function's sh gets
+// (runPatchCommand). Was the 64 KB a message keeps, cut silently, so
+// `tandem waiting --json` on a folder of 32 projects (310 KB) reached the
+// Tandem patch as half a JSON document and its JSON.parse threw (13 Nov).
+export const PATCH_SH_MAX_BYTES = 16 * 1024 * 1024;
+
+// What sh resolves to: the command's whole output, or an error. Never
+// part of it: a function parsing it would fail somewhere far from the
+// cause, as Tandem's did.
+function shText(command: string, out: CommandOutcome): string {
+  // Only the start of its last line: the output can be megabytes now.
+  if (!out.ok) throw new Error(`${command} failed${out.exitCode !== undefined ? ` (exit ${out.exitCode})` : ''}: ${(out.text.trim().split('\n').pop() ?? '').slice(0, 1000)}`);
+  if (out.truncated) throw new Error(`${command} printed more than the ${Math.round(PATCH_SH_MAX_BYTES / 1024 / 1024)} MB a patch's sh reads`);
+  return out.text;
+}
+
 type LiveSh = { dir: string; key: string; run: (command: string) => Promise<CommandOutcome>; close: () => void };
 
 // How a patch's live function runs a command. A trusted-by-hash patch's
@@ -971,7 +1049,12 @@ function callThenClose(call: () => unknown, shIn: LiveSh): unknown {
 // and only what trusting it covers (liveSh).
 // `matched` is what made a tool patch apply: the paths its appliesTo
 // found (two .tandem files in a folder are two), and empty otherwise.
-export type ItemsContext = { cwd: string; threadId: string; matched: string[]; sh: (command: string) => Promise<string> };
+// `thread` is the thread it's for: its title and its projects (a part
+// carries its parent), so a patch in a folder many threads share can show
+// in only some of them (`when: ({ thread }) => thread.projects.some(...)`).
+export type PatchThread = { title: string; projects: { id: string; title: string; parent?: { id: string; title: string } }[] };
+export type ItemsContext = { cwd: string; threadId: string; thread: PatchThread; matched: string[]; sh: (command: string) => Promise<string> };
+const NO_THREAD: PatchThread = { title: '', projects: [] };
 type ItemsFunction = (ctx: ItemsContext) => unknown;
 
 // The `items` functions of loaded patch files, by file and the panel's id
@@ -998,15 +1081,11 @@ export async function renderListPanel(
   // A project folder's patch runs in that folder, as its actions do.
   const cwd = info?.folder ?? ctx.cwd;
   const shIn = liveSh(info?.file, cwd, ctx);
-  const sh = async (command: string) => {
-    const out = await shIn.run(command);
-    if (!out.ok) throw new Error(`${command} failed${out.exitCode !== undefined ? ` (exit ${out.exitCode})` : ''}: ${out.text.trim().split('\n').pop() ?? ''}`);
-    return out.text;
-  };
+  const sh = async (command: string) => shText(command, await shIn.run(command));
   let timer: NodeJS.Timeout | undefined;
   try {
     const value = await Promise.race([
-      Promise.resolve().then(() => callThenClose(() => fn({ cwd, threadId: ctx.threadId, matched: info?.matched ?? [], sh }), shIn)),
+      Promise.resolve().then(() => callThenClose(() => fn({ cwd, threadId: ctx.threadId, thread: ctx.thread ?? NO_THREAD, matched: info?.matched ?? [], sh }), shIn)),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`took over ${Math.round((ctx.timeoutMs ?? LIST_TIMEOUT_MS) / 1000)} seconds`)), ctx.timeoutMs ?? LIST_TIMEOUT_MS);
       }),
@@ -1024,7 +1103,7 @@ export async function renderListPanel(
 // ------------------------------------------------------------ live state
 
 type LiveFunction = (ctx: ItemsContext) => unknown;
-type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; summary?: LiveFunction };
+type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFunction; summary?: LiveFunction };
 
 // The when and badge functions of loaded patch files' actions and panels,
 // keyed like listFunctions. Kept off the items, which go over the wire.
@@ -1062,10 +1141,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       const key = `${shIn.key}\u0000${command}`;
       let out = ran.get(key);
       if (!out) {
-        out = shIn.run(command).then((o) => {
-          if (!o.ok) throw new Error(`${command} failed${o.exitCode !== undefined ? ` (exit ${o.exitCode})` : ''}: ${o.text.trim().split('\n').pop() ?? ''}`);
-          return o.text;
-        });
+        out = shIn.run(command).then((o) => shText(command, o));
         ran.set(key, out);
       }
       return out;
@@ -1073,7 +1149,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        Promise.resolve().then(() => callThenClose(() => fn({ cwd, threadId: ctx.threadId, matched: info?.matched ?? [], sh }), shIn)),
+        Promise.resolve().then(() => callThenClose(() => fn({ cwd, threadId: ctx.threadId, thread: ctx.thread ?? NO_THREAD, matched: info?.matched ?? [], sh }), shIn)),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error(`took over ${Math.round(timeoutMs / 1000)} seconds`)), timeoutMs);
         }),
@@ -1086,16 +1162,18 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       shIn.close();
     }
   };
-  const settle = async <T extends { id: string; patch: string; badge?: number; summary?: string }>(item: T): Promise<T | undefined> => {
+  const settle = async <T extends { id: string; patch: string; title: string; badge?: number; summary?: string }>(item: T): Promise<T | undefined> => {
     const fns = liveFor(set, item);
     if (!fns) return item;
-    const [shown, badge, summary] = await Promise.all([
+    const [shown, badge, label, summary] = await Promise.all([
       fns.when ? call(item.patch, fns.when).then((v) => Boolean(v), () => false) : true,
       fns.badge ? call(item.patch, fns.badge).then(badgeCount, () => undefined) : undefined,
+      fns.label ? call(item.patch, fns.label).then(labelText, () => undefined) : undefined,
       fns.summary ? call(item.patch, fns.summary).then(summaryText, () => undefined) : undefined,
     ]);
     if (!shown) return undefined;
     const out = { ...item };
+    if (label !== undefined) out.title = label;
     delete out.badge;
     delete out.summary;
     if (badge !== undefined) out.badge = badge;
@@ -1121,6 +1199,14 @@ function summaryText(v: unknown): string | undefined {
     .filter(Boolean)
     .slice(0, SUMMARY_LINES);
   return lines.length ? lines.join('\n') : undefined;
+}
+
+// A label function's answer as the chip's title for now: a string, or
+// nothing to keep the title the patch gave.
+function labelText(v: unknown): string | undefined {
+  // One line: a chip is one line tall, and newlines would stack it.
+  const s = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
+  return s ? s.slice(0, 60).trim() : undefined;
 }
 
 // A badge function's answer as a count: a number, a numeric string or a
@@ -1188,6 +1274,9 @@ export type CommandOutcome = { ok: boolean; exitCode?: number; text: string; tru
 // How long a command action may run. Long enough for a test suite, short
 // enough that a dev server started by mistake doesn't hold on for ever.
 export const ACTION_TIMEOUT_MS = 10 * 60_000;
+// How long what a live command left running gets after SIGTERM before
+// SIGKILL (runCommand's `killGroup`).
+export const KILL_GRACE_MS = 2000;
 
 // Runs a command action's command in the thread's folder through a login
 // shell (so Mike's PATH, nvm and the like apply, as in a terminal), with the
@@ -1197,9 +1286,19 @@ export function runCommand(
   command: string,
   // `background`: builds and tests (a worktree's setup, turn hooks) run at
   // background priority (background.ts). Buttons Mike presses don't.
-  opts: { cwd: string; env: Record<string, string | undefined>; shell?: string[]; timeoutMs?: number; background?: boolean },
+  // `killGroup`: when the shell exits (or times out), end what it left
+  // running too: SIGTERM to its whole process group, then SIGKILL to
+  // whatever's still there after `killGraceMs`, so a live command's `&`
+  // can't outlive it (shell-allowlist.ts). A program that leaves the group
+  // (setsid, setpgid, a daemon that forks away) isn't reached; none on the
+  // live list does.
+  // `maxBytes`: how much of what it printed is kept, 64 KB unless said
+  // (what fits in a message). A patch function's sh asks for far more
+  // (PATCH_SH_MAX_BYTES): it parses the output itself, never sends it on.
+  opts: { cwd: string; env: Record<string, string | undefined>; shell?: string[]; timeoutMs?: number; background?: boolean; killGroup?: boolean; killGraceMs?: number; maxBytes?: number },
 ): Promise<CommandOutcome> {
   const started = Date.now();
+  const maxBytes = opts.maxBytes ?? LIMITS.toolResultText;
   const [shellBin, ...shellArgs] = opts.shell ?? loginShell();
   const [bin, args] = opts.background ? inBackground(shellBin, [...shellArgs, command]) : [shellBin, [...shellArgs, command]];
   return new Promise((resolve) => {
@@ -1209,7 +1308,7 @@ export function runCommand(
     // A little past the limit is read, so the cut back to it can be placed
     // where no secret is split (safe-cut.ts): what's kept goes to Convex in a
     // hook's message.
-    const limit = LIMITS.toolResultText + CUT_LOOKAHEAD;
+    const limit = maxBytes + CUT_LOOKAHEAD;
     const take = (chunk: Buffer) => {
       if (size >= limit) {
         truncated = true;
@@ -1234,26 +1333,56 @@ export function runCommand(
     }
     const timeoutMs = opts.timeoutMs ?? ACTION_TIMEOUT_MS;
     let timedOut = false;
+    let ending = false;
+    // SIGTERM to the group, then SIGKILL once the grace is up if any of it
+    // is still there (checked as it goes, so a group that's gone isn't
+    // signalled again).
+    const endGroup = () => {
+      if (ending) return;
+      ending = true;
+      const pgid = child.pid!;
+      // A program that left the group can hold our pipes open for as long
+      // as it lives, and the command's answer would wait on it.
+      const letGo = () => {
+        setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }, 500).unref();
+      };
+      if (!killGroup(pgid, 'SIGTERM')) return letGo();
+      const deadline = Date.now() + (opts.killGraceMs ?? KILL_GRACE_MS);
+      const tick = setInterval(() => {
+        const alive = groupAlive(pgid);
+        if (alive && Date.now() < deadline) return;
+        clearInterval(tick);
+        if (alive) killGroup(pgid, 'SIGKILL');
+        letGo();
+      }, 50);
+      tick.unref();
+    };
+    // At the limit, the whole process group (a shell's children too) gets
+    // SIGTERM, then SIGKILL once the grace is up, whether or not
+    // `killGroup` asked for that on exit too: a command that ignores
+    // SIGTERM (`trap '' TERM`) never closed its pipes, and whatever waited
+    // on it (a worktree's setup before the first turn, its teardown before
+    // the cleanup, which messages, actions and handovers wait on) waited
+    // for ever (Codex's review, 9 Nov).
     const timer = setTimeout(() => {
       timedOut = true;
-      // The whole process group: a shell's children too.
-      try {
-        process.kill(-child.pid!, 'SIGTERM');
-      } catch {
-        child.kill('SIGTERM');
-      }
+      endGroup();
     }, timeoutMs);
     child.stdout.on('data', take);
     child.stderr.on('data', take);
     const finish = (code: number | null, error?: string) => {
       clearTimeout(timer);
       let text = Buffer.concat(chunks).toString('utf8');
-      // Stopped reading part way: what was cut there was never seen whole.
-      if (truncated) text = dropPartialEnd(text);
-      if (Buffer.byteLength(text, 'utf8') > LIMITS.toolResultText) {
+      // What fits in the limit, cut where no secret is split; stopped reading
+      // part way, never in the run reading stopped in either (safe-cut.ts).
+      const fits = Buffer.byteLength(text, 'utf8') > maxBytes ? Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '').length : text.length;
+      if (truncated) text = text.slice(0, safeEndOfPartial(text, fits));
+      else if (fits < text.length) {
         truncated = true;
-        const kept = Buffer.from(text, 'utf8').subarray(0, LIMITS.toolResultText).toString('utf8').replace(/\uFFFD$/, '');
-        text = text.slice(0, safeEnd(text, kept.length));
+        text = text.slice(0, safeEnd(text, fits));
       }
       if (error) text = text ? `${text}\n${error}` : error;
       if (timedOut) {
@@ -1270,6 +1399,7 @@ export function runCommand(
       });
     };
     child.on('error', (e) => finish(null, e.message));
+    if (opts.killGroup) child.on('exit', endGroup);
     child.on('close', (code) => finish(code));
   });
 }
