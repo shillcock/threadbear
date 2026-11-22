@@ -11,7 +11,7 @@
 # install-runner.sh runs --check first and only builds when the sources
 # changed or the app is missing, so the app is rebuilt rarely. Its
 # signature is what macOS ties privacy grants to, so it is signed the way
-# app/build-app.sh signs the Mac app: with the first Apple Development
+# app/build-app.sh signs the Mac app: with the first usable Apple Development
 # identity (THREADBEAR_SIGN_IDENTITY to pick one), or ad hoc with the
 # designated requirement pinned to the bundle id, so that a rebuild keeps
 # the same identity either way.
@@ -89,9 +89,10 @@ COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)"
 printf '{\n  "sources": "%s",\n  "commit": "%s",\n  "builtAt": "%s"\n}\n' \
   "$(sources_hash)" "$COMMIT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE_DIR/Contents/Resources/build.json"
 
+# Use the fingerprint: certificate names can be shared by revoked and new ones.
 SIGN_IDENTITY="${THREADBEAR_SIGN_IDENTITY:-$({
   security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' \
+    | sed -n '/CSSMERR_/d; /"Apple Development:/s/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\).*/\1/p' \
     | head -n 1
 } || true)}"
 SIGNING_REQUIREMENTS=()

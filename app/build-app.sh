@@ -90,14 +90,15 @@ if [[ -f "$ICON_SOURCE" ]]; then
   rm -rf "$(dirname "$ICONSET")"
 fi
 
-# Sign with the first Apple Development identity so the app keeps the same
+# Sign with the first usable Apple Development identity so the app keeps the same
 # identity across rebuilds (notification and other privacy permissions
 # stick). Falls back to ad hoc; then the designated requirement is pinned to
 # the bundle id, because an ad hoc one is the binary's hash and changes on
 # every build.
+# Use the fingerprint: certificate names can be shared by revoked and new ones.
 SIGN_IDENTITY="${THREADBEAR_SIGN_IDENTITY:-$({
   security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' \
+    | sed -n '/CSSMERR_/d; /"Apple Development:/s/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\).*/\1/p' \
     | head -n 1
 } || true)}"
 SIGNING_REQUIREMENTS=()
