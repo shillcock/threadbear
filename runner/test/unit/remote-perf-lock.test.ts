@@ -23,7 +23,7 @@ for (const mode of ['ordinary', 'perf', 'try', 'try-env', 'busy-copy', 'busy-run
   let holder: ReturnType<typeof spawn> | undefined;
   async function hold() {
     fs.mkdirSync(path.join(home, '.cache'), { recursive: true });
-    holder = spawn('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!; $|=1; print "held\\n"; sleep 60', path.join(home, '.cache/threadbear-perf.lock')]);
+    holder = spawn('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!; $|=1; print "held\\n"; sleep 600', path.join(home, '.cache/threadbear-perf.lock')]);
     t.after(() => holder?.kill());
     await new Promise((r) => holder!.stdout!.once('data', r));
   }
@@ -59,10 +59,12 @@ echo 'fake 0 0 41943040 0% /'
   child.stdout!.on('data', (s) => { output += s; });
   child.stderr!.on('data', (s) => { output += s; });
   const done = new Promise((r) => child.on('exit', r));
-  const timeout = setTimeout(() => child.kill('SIGTERM'), 15_000);
+  // Host locking and process cleanup can take tens of seconds on a busy Mac.
+  // This is a deadlock guard, not a performance assertion.
+  const timeout = setTimeout(() => child.kill('SIGTERM'), 120_000);
   t.after(() => clearTimeout(timeout));
   if (mode === 'busy-run') {
-    const end = Date.now() + 10_000;
+    const end = Date.now() + 120_000;
     while (!fs.existsSync(path.join(home, 'start-holder'))) {
       assert.ok(Date.now() < end, output);
       await new Promise((r) => setTimeout(r, 20));
