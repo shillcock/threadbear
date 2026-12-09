@@ -17,7 +17,7 @@
 // that prints nothing costs no agent (schedule-check.ts).
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { untrustedGitRunSync } from './safe-git.ts';
 import { filesThatRunIt, gateCacheDir, keptVerdict, watchedWorkflows, type GateCache, type Gh, type HeldWorkflow, type Run, type Verdict } from './land-gate.ts';
 
 export type FixThreadState = 'open' | 'archived' | 'gone';
@@ -162,16 +162,23 @@ function lock(cacheDir: string, file: string): (() => void) | undefined {
 // The checkout a fix thread starts in: the repo's main one, which gets it
 // a worktree of its own.
 export function mainCheckoutOf(root: string): string {
-  try {
-    const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    if (path.basename(common) === '.git') return path.dirname(common);
-  } catch {
-    // as given
-  }
-  return root;
+  const r = untrustedGitRunSync(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const common = r.ok ? r.stdout.trim() : '';
+  return common && path.basename(common) === '.git' ? path.dirname(common) : root;
 }
 
-export type WatchDeps = { gh: Gh; threads: FixThreads; cache?: GateCache; now?: () => number };
+export type WatchDeps = { gh: Gh; threads: FixThreads; cache?: GateCache; now?: () => number; clock?: () => number };
+
+// When GitHub stops answering, each gh call waits out its 20 s timeout, and a
+// look over every watched workflow outran the schedule's 300 s check (6 Dec).
+// Past this, the rest of the look goes without GitHub: those workflows read as
+// unknown (or what was kept), and the next look asks again.
+export const LOOK_BUDGET_MS = 90_000;
+
+function withinBudget(run: Gh, clock: () => number): Gh {
+  const until = clock() + LOOK_BUDGET_MS;
+  return (args, cwd) => (clock() >= until ? Promise.resolve({ ok: false, stdout: '', stderr: 'GitHub was too slow earlier in this look' }) : run(args, cwd));
+}
 
 // A look at every watched workflow, as tb red-watch does. Says what it did,
 // for a person running it by hand; throws only when a thread couldn't be
@@ -182,6 +189,7 @@ export async function watchRed(root: string, deps: WatchDeps): Promise<string[]>
   const cache: GateCache = deps.cache ?? { dir };
   const now = deps.now ?? Date.now;
   const cwd = mainCheckoutOf(root);
+  const ask = withinBudget(deps.gh, deps.clock ?? Date.now);
   const did: string[] = [];
   const failed: string[] = [];
   for (const w of watchedWorkflows(root)) {
@@ -191,7 +199,7 @@ export async function watchRed(root: string, deps: WatchDeps): Promise<string[]>
       continue;
     }
     try {
-      const { verdict } = await keptVerdict(root, w.file, deps.gh, cache);
+      const { verdict } = await keptVerdict(root, w.file, ask, cache);
       const was = readWatch(dir, w.file);
       const at = new Date(now()).toISOString();
       const { next, act } = await step(w, was, verdict, deps.threads, at);
