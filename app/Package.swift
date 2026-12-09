@@ -46,7 +46,9 @@ let package = Package(
             path: "Sources/Threadbear",
             // Big pictures (the Librarian's page). Looked up through Art,
             // never Bundle.module, which stops the app if the bundle's missing.
-            resources: [.copy("Resources/Art"), .copy("Resources/Rich")],
+            // Process the shared diagram folder so SwiftPM copies its files,
+            // rather than preserving a relative symlink in the bundle.
+            resources: [.copy("Resources/Art"), .process("Resources/Rich")],
             // The AppKit side renders and measures text off the main thread
             // with non-Sendable TextKit objects confined to one thread each;
             // Swift 5 mode keeps that from drowning in Sendable errors.

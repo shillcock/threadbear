@@ -190,7 +190,7 @@ final class RichRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
             .compactMap { $0?.appendingPathComponent(name) }
             .first { FileManager.default.fileExists(atPath: $0.path) }
             .flatMap(Bundle.init(url:))
-        guard let url = bundle?.url(forResource: "pele", withExtension: "js", subdirectory: "Rich") else { return nil }
+        guard let url = bundle?.url(forResource: "pele", withExtension: "js") else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)
     }()
 
