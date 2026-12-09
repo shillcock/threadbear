@@ -57,7 +57,7 @@ if (player) {
   const toggleButton = player.querySelector(".player-toggle");
   const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let current = 0;
-  let inView = true;
+  let inView = !("IntersectionObserver" in window);
   let paused = still;
   // When autoplay's refused (Low Power Mode on an iPhone, say), the bar and the move to the next
   // clip run by the clock instead: when that clock started and how long the clip is.
@@ -78,6 +78,8 @@ if (player) {
       clockStart = 0;
       return;
     }
+    // Start loading the next clip only once the player is visible and playing.
+    clips[(current + 1) % clips.length].preload = "auto";
     clip.play().catch(() => {
       clockLength = (clip.duration || 12) * 1000;
       clockStart = performance.now() - (clip.currentTime || 0) * 1000;
@@ -101,10 +103,7 @@ if (player) {
     });
     caption.textContent = features[current].querySelector(".feat-text").textContent;
     const clip = clips[current];
-    clip.preload = "auto";
     if (clip.readyState > 0) clip.currentTime = 0;
-    // The next clip loads while this one plays, so it's ready when its turn comes.
-    clips[(current + 1) % clips.length].preload = "auto";
     clockStart = 0;
     play();
   };
@@ -144,7 +143,7 @@ if (player) {
       .observe(player.querySelector(".stage"));
   }
   document.addEventListener("visibilitychange", play);
-  if (still) player.classList.add("paused");
+  if (still) setPaused(true);
   show(0);
 }
 
@@ -175,20 +174,19 @@ if (prompt) {
       }, 6000);
     });
   }
+}
 
-  // "See the prompt" in the hero: a link down to it without JavaScript, a peek at it here with.
-  for (const link of document.querySelectorAll("[data-peek]")) {
-    const peek = document.getElementById(link.getAttribute("aria-controls"));
-    peek.querySelector("code").textContent = text;
-    link.setAttribute("role", "button");
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      const open = link.getAttribute("aria-expanded") !== "true";
-      link.setAttribute("aria-expanded", String(open));
-      peek.hidden = !open;
-      link.textContent = open ? "Hide the prompt" : "See the prompt";
-    });
-  }
+// What's new's dot: shown until you've opened /changelog since the newest release came out.
+// Release dates are YYYY-MM-DD, so comparing them as strings is comparing dates. Storage can
+// throw (Safari's private windows used to), in which case the dot just stays.
+{
+  const KEY = "threadbear-seen-release";
+  const link = document.querySelector(".whats-new[data-release]");
+  const latest = link?.dataset.release;
+  try {
+    if (latest && document.body.classList.contains("page-changelog")) localStorage.setItem(KEY, latest);
+    if (latest && (localStorage.getItem(KEY) ?? "") >= latest) link.classList.add("seen");
+  } catch {}
 }
 
 // "Send this page to my Mac": only on a phone (or anything with a touch screen and no mouse)

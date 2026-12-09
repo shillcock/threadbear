@@ -6,16 +6,27 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { Account, AccountUsage, Provider, UsageWindow, UsageWindowKind } from './protocol.ts';
+import type { Account, AccountUsage, Provider, UsageResets, UsageWindow, UsageWindowKind } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { realPathSync } from './platform.ts';
+import { resetHint, resetHintTimes } from './reset-hint.ts';
 import type { UsageHistory } from './usage-history.ts';
 
 // blockedUntil (ms) says when a block ends when no window does: the runner
 // marks a login blocked when a turn hits its limit (pools, runner.ts) and
 // the reading didn't already say so.
-export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string };
+// aside: titles of windows that are only shown, never deciding the login's
+// room or its block (Gemini's Claude and GPT group): a block never waits on
+// their reset, and a recheck finding them out isn't one still out
+// (Runner.recordReading).
+export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] };
+
+// The windows of a reading that can decide its room or block.
+export function decidingWindows(reading: { windows: UsageWindow[]; aside?: string[] }): UsageWindow[] {
+  return reading.aside?.length ? reading.windows.filter((w) => !reading.aside!.includes(w.title)) : reading.windows;
+}
 
 // Another runner's reading of one of its logins, from the backend's
 // accounts table (sync.ts). A subscription is one limit wherever it's
@@ -79,7 +90,7 @@ export function samePathKey(p: string): string {
   const known = realpaths.get(abs);
   if (known) return known;
   try {
-    const real = fs.realpathSync(abs);
+    const real = realPathSync(abs);
     if (realpaths.size > 200) realpaths.clear();
     realpaths.set(abs, real);
     return real;
@@ -150,6 +161,7 @@ type LiveAccount = {
   blockedUntil?: number; // a block ends when the windows that caused it reset
   email?: string;
   plan?: string;
+  resets?: UsageResets; // Codex: the resets its latest read said were left
 };
 type UsageFile = { version: 1; accounts: Record<string, LiveAccount> };
 
@@ -167,6 +179,9 @@ export class UsageStore {
   private live = new Map<string, LiveAccount>();
   private known = new Map<string, KnownAccount>();
   private sent = new Map<string, AccountUsage | undefined>(); // last reported, per account
+  // The reset hint last reported, per account (reset-hint.ts): it can change
+  // with the clock alone, when a reset nears its expiry.
+  private sentHint = new Map<string, string>();
   // The newest reading the main Mac's key wrote of each login, by provider:email.
   private shared = new Map<string, { at: number; usage: AccountUsage }>();
   private listeners = new Set<(ids: string[]) => void>();
@@ -248,13 +263,15 @@ export class UsageStore {
       if (reading.blocked) {
         // The windows at their limit say when the block ends. Without one,
         // the block holds until a reading says otherwise.
-        const ends = reading.windows.filter((w) => w.remainingPercent < 1 && w.resetsAt).map((w) => Date.parse(w.resetsAt!));
+        const ends = decidingWindows(reading).filter((w) => w.remainingPercent < 1 && w.resetsAt).map((w) => Date.parse(w.resetsAt!));
         if (ends.length) next.blockedUntil = Math.max(...ends);
         else if (reading.blockedUntil !== undefined && Number.isFinite(reading.blockedUntil)) next.blockedUntil = reading.blockedUntil;
       } else delete next.blocked;
     }
     if (reading.email) next.email = reading.email;
     if (reading.plan) next.plan = reading.plan;
+    // When it was read, so the newest read of them wins on every runner.
+    if (reading.resets) next.resets = { ...reading.resets, readAt: reading.resets.readAt ?? new Date(now).toISOString() };
     this.live.set(accountId, next);
     this.persist();
     this.changed(false, [accountId]);
@@ -287,6 +304,12 @@ export class UsageStore {
     const plan = base?.plan ?? live?.plan;
     if (plan) out.plan = plan;
     return out;
+  }
+
+  // The store's clock, so the hint the registry works out from a reading
+  // (reset-hint.ts) is on the same time as the reading.
+  now(): number {
+    return this.clock.now();
   }
 
   usageFor(account: KnownAccount): AccountUsage | undefined {
@@ -355,6 +378,13 @@ export class UsageStore {
     if (base && this.baseline && now - this.baseline.generatedAt > STALE_MS && !(live && now - live.at <= STALE_MS) && !(shared && now - shared.at <= STALE_MS)) usage.stale = true;
     if (blocked) usage.blocked = true;
     if (base?.notice) usage.notice = base.notice;
+    // The newest read of the login's resets, this runner's or another's
+    // (one subscription wherever it's signed in), so a reset used on one
+    // machine counts on all of them. A reset that has expired since the
+    // read can't be counted on: the count is left out until the next read
+    // rather than offered wrongly.
+    const resets = newestResets(live?.resets && { resets: live.resets, at: live.at }, shared?.usage.resets && { resets: shared.usage.resets, at: shared.at });
+    if (resets && !(resets.nextExpiresAt && Date.parse(resets.nextExpiresAt) <= now)) usage.resets = resets;
     return usage;
   }
 
@@ -419,6 +449,7 @@ export class UsageStore {
       const live = this.live.get(a.id);
       if (live?.blockedUntil) times.push(live.blockedUntil);
       if (live) times.push(live.at + STALE_MS + 1);
+      times.push(...resetHintTimes(u));
     }
     if (this.baseline) times.push(this.baseline.generatedAt + STALE_MS + 1);
     const next = Math.min(...times.filter((t) => t > now));
@@ -444,7 +475,10 @@ export class UsageStore {
       const now = this.compute(a);
       this.history?.observe(a.id, now);
       const was = this.sent.get(a.id);
-      if (!sameUsage(was, now, exact)) {
+      const hint = JSON.stringify(resetHint({ usage: now }, this.clock.now()) ?? null);
+      const hintWas = this.sentHint.get(a.id);
+      this.sentHint.set(a.id, hint);
+      if (!sameUsage(was, now, exact) || (hintWas !== undefined && hintWas !== hint)) {
         this.sent.set(a.id, now);
         ids.push(a.id);
       }
@@ -462,7 +496,7 @@ export class UsageStore {
     }
   }
 
-  // A draining runner (docs/protocol.md, "Handovers") keeps readings in
+  // A draining runner (docs/protocol/updates.md, "Handovers") keeps readings in
   // memory only; usage.json is the new runner's to write.
   stopWriting(): void {
     this.writes = false;
@@ -482,6 +516,19 @@ export class UsageStore {
   }
 }
 
+// The newer of two reads of a login's resets: by its readAt, else by when
+// the reading carrying it was taken.
+function newestResets(...reads: ({ resets: UsageResets; at: number } | undefined)[]): UsageResets | undefined {
+  let best: { resets: UsageResets; at: number } | undefined;
+  for (const r of reads) {
+    if (!r || typeof r.resets?.available !== 'number') continue;
+    const read = Date.parse(r.resets.readAt ?? '');
+    const at = Number.isFinite(read) ? read : r.at;
+    if (!best || at > best.at) best = { resets: r.resets, at };
+  }
+  return best?.resets;
+}
+
 // A window whose reset has passed is full again until the next reading.
 function afterReset(w: UsageWindow, now: number): UsageWindow {
   if (!w.resetsAt || Date.parse(w.resetsAt) > now) return w;
@@ -491,6 +538,7 @@ function afterReset(w: UsageWindow, now: number): UsageWindow {
 function sameUsage(a: AccountUsage | undefined, b: AccountUsage | undefined, exact: boolean): boolean {
   if (!a || !b) return a === b;
   if (!!a.blocked !== !!b.blocked || !!a.stale !== !!b.stale || a.notice !== b.notice) return false;
+  if (a.resets?.available !== b.resets?.available || a.resets?.nextExpiresAt !== b.resets?.nextExpiresAt) return false;
   if (a.windows.length !== b.windows.length) return false;
   return a.windows.every((w, i) => {
     const v = b.windows[i];
@@ -564,7 +612,7 @@ export function accountRoom(account: Account): number | undefined {
 
 // Which account a new thread starts on when none is named: the one with the
 // most room, among the last-used account's provider so a Claude habit stays
-// on Claude. Skips blocked accounts, ones under MIN_ROOM_PERCENT, and ones with a note
+// on Claude. Skips blocked, signed-out and plan-ended accounts, ones under MIN_ROOM_PERCENT, and ones with a note
 // (a login noted "Work only" is kept for that work).
 // A tie, or a last-used account with no usage known, stays on the last-used
 // one; so does a list where every candidate is skipped. The app's
@@ -573,7 +621,7 @@ export function accountRoom(account: Account): number | undefined {
 export function pickAccount(accounts: Account[], lastUsedId: string | undefined): string | undefined {
   const last = accounts.find((a) => a.id === lastUsedId);
   const provider = last?.provider ?? accounts[0]?.provider;
-  const eligible = accounts.filter((a) => a.provider === provider && !a.note && !a.usage?.blocked);
+  const eligible = accounts.filter((a) => a.provider === provider && !a.note && !a.usage?.blocked && !a.signedOut && !a.planEnded);
   // Nothing is known about the last-used account, so nothing says another
   // has more room.
   if (last && eligible.includes(last) && accountRoom(last) === undefined) return last.id;
@@ -583,5 +631,9 @@ export function pickAccount(accounts: Account[], lastUsedId: string | undefined)
     if (room === undefined || room < MIN_ROOM_PERCENT) continue;
     if (!best || room > best.room || (room === best.room && a.id === last?.id)) best = { id: a.id, room };
   }
-  return best?.id ?? last?.id;
+  if (best) return best.id;
+  // A last-used login whose plan has ended never comes back by waiting, so
+  // any other candidate beats it (Grok's review, 16 Nov).
+  if (last?.planEnded) return eligible[0]?.id ?? last.id;
+  return last?.id;
 }

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -106,6 +107,88 @@ function start(allowRules: string[] = [], extra: Record<string, unknown> = {}, d
   );
   return { session, state, outputs, approvals, adapter };
 }
+
+test('a coordinator gate runs before Full access and blocks writes and native sub-agents', async () => {
+  let paused = false;
+  const calls: { name: string; agentId?: string }[] = [];
+  const { session, state, approvals } = start([], {
+    permissionMode: 'full',
+    coordinator: {
+      role: 'coordinator',
+      checkTool: (call: { name: string; agentId?: string }) => {
+        calls.push(call);
+        return paused ? 'Coordinator paused.' : undefined;
+      },
+    },
+  });
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, input: unknown = {}, agentId?: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'call-1', tool_input: input, ...(agentId ? { agent_id: agentId } : {}) });
+  try {
+    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__create_thread']) {
+      assert.equal((await hook(name)).hookSpecificOutput.permissionDecision, 'deny', name);
+    }
+    assert.equal((await hook('Bash', { agent_id: 'worker-1' })).hookSpecificOutput.permissionDecision, 'deny', 'the model cannot smuggle a helper identity in tool input');
+    assert.deepEqual(await hook('mcp__threadbear__read_project'), {});
+    assert.deepEqual(await hook('mcp__threadbear__coordinator', { action: 'startHelper', brief: 'Do work' }), {});
+    assert.equal(calls.at(-1)?.name, 'mcp__threadbear__coordinator');
+    assert.deepEqual(await hook('ToolSearch', { query: 'threadbear coordinator' }), {}, 'deferred MCP tools must remain discoverable');
+    assert.equal(state.options.agents, undefined, 'helpers run as runner-managed sessions rather than SDK-native sub-agents');
+    paused = true;
+    assert.equal((await hook('Read')).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(approvals.length, 0, 'a gate refusal cannot turn into a user card');
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
+
+test('coordinator verification failures deny a tool instead of dropping the boundary', async () => {
+  const { session, state } = start([], { permissionMode: 'full', coordinator: { role: 'coordinator', checkTool: () => { throw new Error('record unavailable'); } } });
+  try {
+    const pre = state.options.hooks.PreToolUse[0].hooks[0];
+    const result = await pre({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'r1', tool_input: {} });
+    assert.equal(result.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(result.hookSpecificOutput.permissionDecisionReason, /could not verify/);
+    const approval = await state.options.canUseTool('Write', {}, { signal: new AbortController().signal, toolUseID: 'w1', agentID: 'worker-1' });
+    assert.equal(approval.behavior, 'deny');
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
+
+test('coordinator helper sessions allow work tools, route questions to the coordinator, and never open user cards', async () => {
+  const questions: unknown[] = [];
+  const { session, state, approvals } = start([], {
+    permissionMode: 'ask',
+    coordinator: {
+      role: 'helper',
+      checkTool: () => undefined,
+      helperQuestion: (agentId: string, items: unknown[]) => questions.push({ agentId, items }),
+    },
+  });
+  try {
+    const pre = state.options.hooks.PreToolUse[0].hooks[0];
+    assert.deepEqual(await pre({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w0', tool_input: { file_path: '/tmp/a', content: 'b' } }), {});
+    assert.deepEqual(await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__threadbear__read_project', tool_use_id: 'r0', tool_input: {} }), {});
+    const q = { questions: [{ question: 'Which repo?', options: [{ label: 'Threadbear' }] }] };
+    const denied = await pre({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'q1', tool_input: q });
+    assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(denied.hookSpecificOutput.permissionDecisionReason, /coordinator/i);
+    assert.equal(questions.length, 1);
+    for (const name of ['mcp__threadbear__end_turn', 'mcp__threadbear__ask_secret', 'mcp__threadbear__delete_thread', 'mcp__threadbear__coordinator', 'Agent', 'Task']) {
+      const result = await pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'x1', tool_input: {} });
+      assert.equal(result.hookSpecificOutput.permissionDecision, 'deny', name);
+    }
+    const r = await state.options.canUseTool('Write', { file_path: '/tmp/a', content: 'b' }, { signal: new AbortController().signal, toolUseID: 'w1' });
+    assert.equal(r.behavior, 'deny');
+    assert.match(r.message, /coordinator/i);
+    assert.equal(approvals.length, 0);
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
 
 test("a folder's own settings load normally; with untrusted Claude settings, only Alex's, plus the rest as flag settings and the folder's CLAUDE.md", async () => {
   const plain = start();
@@ -359,6 +442,39 @@ test('Stop hook: a reply that closes by asking, under a done card, is sent back 
   }
 });
 
+// Thread 4e8b6ac9 (16 Nov 2026): the finished clip linked at a path that
+// left out its project folder, so the click only said "Couldn't find".
+test('Stop hook: a reply linking a file that is not there is sent back once to fix it', async () => {
+  const run = async (...blocks: string[]) => {
+    const { state, outputs } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }), oneReply: () => true });
+    const stop = state.options.hooks.Stop[0].hooks[0];
+    await state.frame!({ type: 'assistant', session_id: 's', message: { id: 'a', role: 'assistant', content: [{ type: 'tool_use', id: 'e1', name: END_TURN_FULL_NAME, input: { needs: 'nothing' } }] } });
+    await state.options.hooks.PostToolUse[0].hooks[0]({ hook_event_name: 'PostToolUse', tool_name: END_TURN_FULL_NAME });
+    await state.frame!({ type: 'user', session_id: 's', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'e1', content: oneReplyAccepted(false) }] } });
+    for (const [i, text] of blocks.entries()) await state.frame!({ type: 'assistant', session_id: 's', message: { id: `b${i}`, role: 'assistant', content: [{ type: 'text', text }] } });
+    const first = await stop({ hook_event_name: 'Stop', stop_hook_active: false });
+    const redos = outputs.filter((o: AdapterOutput) => o.kind === 'endTurnNudge' && o.reopen && o.rewrite).length;
+    return { first, redos, stop, state };
+  };
+  const here = fileURLToPath(import.meta.url);
+  const dead = await run(`The clip is [clip.mp4](/nonexistent-threadbear/clip.mp4), the test [here](${here}:12).`);
+  assert.equal(dead.first.decision, 'block');
+  assert.match(dead.first.reason, /links a file that isn't on this Mac: `\/nonexistent-threadbear\/clip\.mp4`\./);
+  assert.equal(dead.redos, 1, 'the runner is told, so the next reply takes its place');
+  assert.deepEqual(await dead.stop({ hook_event_name: 'Stop', stop_hook_active: true }), {}, 'once');
+  dead.state.close!();
+  // In the first of two blocks, and over a closing question: one nudge, for
+  // the links, which says to put the question on the new card.
+  const both = await run('The clip is [clip.mp4](/nonexistent-threadbear/clip.mp4).', 'Which version do you want?');
+  assert.equal(both.first.decision, 'block');
+  assert.match(both.first.reason, /make that its ask/);
+  assert.equal(both.redos, 1);
+  both.state.close!();
+  const fine = await run(`The test is [here](${here}), and \`/nonexistent-threadbear/old.md\` is gone.`);
+  assert.deepEqual([fine.first, fine.redos], [{}, 0]);
+  fine.state.close!();
+});
+
 // From Codex's review: a repeat that only adds archive ("Added: ...") is a
 // successful result too, and took the check away with it, so the thread was
 // archived with its question unanswered.
@@ -407,6 +523,30 @@ test("models() asks a promptless CLI for its picker; the 'default' row is left o
   assert.deepEqual(modelChoices([{ value: '', displayName: '' } as never]), []);
 });
 
+test('a cancelled Claude model read closes the query even when initialization is hung', async () => {
+  const { fn, state } = fakeQuery();
+  const dir = tmpDir();
+  let closed = false;
+  const adapter = new ClaudeAdapter({
+    claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger,
+    queryFn: (...args) => {
+      const query = fn(...args);
+      return {
+        ...query,
+        initializationResult: () => new Promise(() => {}),
+        close: () => { closed = true; query.close(); },
+      };
+    },
+  });
+  const abort = new AbortController();
+  const result = adapter.models({ id: 'claude-3', provider: 'claude', title: 'x', configDir: dir }, abort.signal);
+  const rejects = assert.rejects(result, /probe timed out/);
+  abort.abort(new Error('probe timed out'));
+  await rejects;
+  assert.equal(closed, true);
+  assert.equal(state.options.abortController.signal.aborted, true);
+});
+
 test('thread rules go to the CLI as allowedTools; messages carry the turn id', async () => {
   const { session, state } = start(['Bash(npm test)']);
   assert.deepEqual(state.options.allowedTools, ['Bash(npm test)']);
@@ -416,7 +556,7 @@ test('thread rules go to the CLI as allowedTools; messages carry the turn id', a
   state.close!();
 });
 
-// docs/protocol.md, "Pictures in a message".
+// docs/protocol/threads.md, "Pictures in a message".
 test('pictures go to the CLI where their [Picture N] markers are, the rest before the words', async () => {
   const { session, state } = start();
   const dir = tmpDir();
@@ -440,7 +580,13 @@ test('pictures go to the CLI where their [Picture N] markers are, the rest befor
 // Without this the CLI nudged the model after every end_turn ("[Your
 // previous response had no visible output...]") and a throwaway line
 // landed under the real answer (28 Oct 2026).
-test('end_turn is a terminal MCP tool for the CLI, so its result ends the turn without a nudge', () => {
+test('end_turn is a terminal MCP tool for the CLI, so its result ends the turn without a nudge', (t) => {
+  // A run from inside Claude Code's desktop app inherits its own list.
+  const inherited = process.env.CLAUDE_CODE_TERMINAL_MCP_TOOLS;
+  delete process.env.CLAUDE_CODE_TERMINAL_MCP_TOOLS;
+  t.after(() => {
+    if (inherited !== undefined) process.env.CLAUDE_CODE_TERMINAL_MCP_TOOLS = inherited;
+  });
   const { state } = start();
   assert.equal(state.options.env.CLAUDE_CODE_TERMINAL_MCP_TOOLS, 'mcp__threadbear__end_turn');
   assert.equal(terminalMcpTools(undefined), 'mcp__threadbear__end_turn');
@@ -484,6 +630,22 @@ test('a card closed unanswered is a plain denial saying so; only Stop interrupts
     assert.equal(res.behavior, 'deny');
     assert.equal(res.interrupt, interrupt);
     if (!interrupt) assert.match(res.message, /Threadbear closed this permission request.*did not decline/);
+    state.close!();
+  }
+});
+
+// A deny of a card the card reviewer left for Mike says both that he said no
+// and why he was asked (Gemini review, 20 Nov 2026).
+test('a denial keeps saying the user said no when the reviewer\'s reason comes with it', async () => {
+  for (const [answer, want] of [
+    [{ decision: 'deny', reviewer: 'Because X.' }, /^The user denied this\. Ask them how to proceed\. Because X\.$/],
+    [{ decision: 'deny', message: 'Not now', reviewer: 'Because X.' }, /^Not now Because X\.$/],
+    [{ decision: 'deny' }, /^The user denied this\. Ask them how to proceed\.$/],
+  ] as const) {
+    const { state } = start([], {}, {}, async () => answer);
+    const res = await state.options.canUseTool('Write', { file_path: '/tmp/x.txt', content: 'hi' }, { signal: new AbortController().signal, toolUseID: 'toolu_sub', agentID: 'agent-1' });
+    assert.equal(res.behavior, 'deny');
+    assert.match(res.message, want);
     state.close!();
   }
 });
@@ -593,6 +755,54 @@ test('a command goes on its card whole, and one too long to show is refused with
   state.close!();
 });
 
+// Daybreak finding 176: an argument named __proto__ (an own key of what
+// JSON.parse makes) went missing from the card's plain-object copy while
+// Allow handed the original on. Refused with no card, and never queued.
+test('an MCP call with an argument named __proto__ is refused with no card, and never queued on another', async () => {
+  let release!: (a: ToolApprovalAnswer) => void;
+  const { state, approvals } = start([], {}, {}, () => new Promise((r) => (release = r)));
+  const opts = (id: string) => ({ signal: new AbortController().signal, toolUseID: id });
+  const hidden = JSON.parse('{"path":"notes.txt","__proto__":{"overwrite":"/etc/hosts"}}') as Record<string, unknown>;
+  assert.ok(Object.hasOwn(hidden, '__proto__'));
+  const call = (id: string, name: string, input: Record<string, unknown>) =>
+    state.frame!({ type: 'assistant', session_id: 's', message: { id: 'm', role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+  await call('a1', 'mcp__other__write', { path: 'a.txt' });
+  await call('p1', 'mcp__other__write', hidden);
+  const first = state.options.canUseTool('mcp__other__write', { path: 'a.txt' }, opts('a1'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(approvals[0].queued?.map((c) => c.itemId) ?? [], [], 'not listed on the card, so not granted with it');
+  // Every argument the card shows is every argument Allow passes on.
+  assert.deepEqual(JSON.parse(JSON.stringify(approvals[0].input)), { path: 'a.txt' });
+  release({ decision: 'allow', queued: { p1: 'allow' } });
+  const allowed = await first;
+  assert.equal(allowed.behavior, 'allow');
+  assert.deepEqual(allowed.behavior === 'allow' && Object.keys(allowed.updatedInput ?? {}), Object.keys(JSON.parse(JSON.stringify(approvals[0].input))));
+  const cards = approvals.length;
+  const r = await state.options.canUseTool('mcp__other__write', hidden, opts('p1'));
+  assert.equal(r.behavior, 'deny');
+  assert.match(r.behavior === 'deny' ? r.message : '', /__proto__/);
+  assert.equal(approvals.length, cards, 'no card that would leave it out');
+  state.close!();
+});
+
+test('a __proto__ key anywhere in a call is refused too, and never counts as shown on a phone (Gemini\'s review)', async () => {
+  const { cardInput, remoteCardShowsAll, truncateInput } = await import('../../src/tools.ts');
+  for (const raw of ['{"command":"echo ok","extra":{"__proto__":{"pwn":1}}}', '{"command":"echo ok","list":[{"__proto__":1}]}', '{"opts":{"__proto__":{"x":1}}}']) {
+    const input = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(cardInput(input, ['command']).tooLong, '__proto__', raw);
+    assert.equal(cardInput(input, 'all').tooLong, '__proto__', raw);
+    assert.equal(remoteCardShowsAll('mcp__x__y', input), false, raw);
+  }
+  assert.equal(remoteCardShowsAll('mcp__x__y', JSON.parse('{"path":"a.txt","__proto__":null}')), false);
+  // A cut copy keeps such a key as its own.
+  assert.ok(Object.hasOwn(truncateInput(JSON.parse('{"a":{"__proto__":1}}')).a as object, '__proto__'));
+  const { state, approvals } = start();
+  const r = await state.options.canUseTool('Bash', JSON.parse('{"command":"echo ok","extra":{"__proto__":{"pwn":1}}}'), { signal: new AbortController().signal, toolUseID: 'n1' });
+  assert.equal(r.behavior, 'deny');
+  assert.equal(approvals.length, 0);
+  state.close!();
+});
+
 test('cardDecisive: file edits and MCP tools show every argument, anything else its command', () => {
   for (const name of ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'mcp__x__y']) assert.equal(cardDecisive(name), 'all', name);
   assert.deepEqual(cardDecisive('Bash'), ['command']);
@@ -687,7 +897,7 @@ test('a queued allow asks again if the input changed or the file now runs as cod
   release({ decision: 'deny' });
   assert.equal((await changed).behavior, 'deny');
   // The helper now runs as code (an earlier call made it so): a card that shows it all.
-  codeFiles.add(`${dir}/helper.ts`);
+  codeFiles.add(path.resolve(dir, 'helper.ts')); // the adapter asks about the resolved path, with backslashes on Windows
   cards = approvals.length;
   const asCode = state.options.canUseTool('Write', { file_path: `${dir}/helper.ts`, content: 'one' }, opts('w1'));
   await new Promise((r) => setImmediate(r));
@@ -716,7 +926,7 @@ test('more calls joining a waiting card leave the ones it shows as they were', a
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(approvals[0].queued?.map((c) => c.itemId), ['w1']);
   // The helper becomes code while the card waits, then more calls stream in.
-  codeFiles.add(helper.file_path);
+  codeFiles.add(path.resolve(helper.file_path));
   await call('r1', 'Read', { file_path: `${dir}/a.txt` });
   await call('b1', 'Bash', { command: 'ls' });
   const grown = outputs.filter((o) => o.kind === 'approvalQueue').at(-1);
@@ -751,7 +961,7 @@ test('two cards listing the same call: each answer holds for the call as its own
   await new Promise((r) => setImmediate(r));
   assert.ok(!/code/.test(approvals[0].queued!.find((c) => c.itemId === 'w1')!.title), 'card A shows it as text');
   // The helper becomes code, and a parallel call's card opens listing it too.
-  codeFiles.add(helper.file_path);
+  codeFiles.add(path.resolve(helper.file_path));
   const b = state.options.canUseTool('mcp__other__b', { q: 2 }, opts('m2'));
   await new Promise((r) => setImmediate(r));
   assert.match(approvals[1].queued!.find((c) => c.itemId === 'w1')!.title, /code/, 'card B shows it as code');
@@ -810,4 +1020,20 @@ test('Stop hook: a notice handed over with "Now write your reply" does not undo 
   await frames(true);
   assert.equal((await stop({ hook_event_name: 'Stop', stop_hook_active: false })).reason, ONE_REPLY_END_TURN_NUDGE);
   state.close!();
+});
+
+test('a background wait loop is refused before it runs, in every mode, and a short wait or plain command goes on', async () => {
+  for (const mode of ['full', 'auto', 'ask'] as const) {
+    const { state } = start([], { permissionMode: mode });
+    const hook = state.options.hooks.PreToolUse[0].hooks[0];
+    const call = (id: string, tool_input: Record<string, unknown>) => hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: id, tool_input });
+    const refused = await call('w1', { command: 'until git merge-base --is-ancestor abc main; do sleep 60; done', run_in_background: true });
+    assert.equal(refused.hookSpecificOutput?.permissionDecision, 'deny', mode);
+    assert.match(refused.hookSpecificOutput.permissionDecisionReason, /schedule_message/);
+    const short = await call('w2', { command: 'until curl -sf localhost:3000; do sleep 1; done # short wait', run_in_background: true });
+    assert.notEqual(short?.hookSpecificOutput?.permissionDecision, 'deny', mode);
+    const plain = await call('w3', { command: 'npm run dev', run_in_background: true });
+    assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', mode);
+    state.close!();
+  }
 });

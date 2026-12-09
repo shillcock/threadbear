@@ -1,4 +1,4 @@
-// Pools in the runner (docs/protocol.md, "Pools"), with fake adapters and
+// Pools in the runner (docs/protocol/settings.md, "Pools"), with fake adapters and
 // the fake clock: picking a pool and login on create (the named model's
 // provider decides), the move before a turn, the move after a usageLimit
 // failure and its carry-on, the wait and its timer (across a restart),
@@ -8,14 +8,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { readRunnerJson, writeRunnerJson } from '../../src/config.ts';
-import type { Account, Pool } from '../../src/protocol.ts';
+import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts';
 import { RpcError } from '../../src/protocol.ts';
+import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 import type { UsageReading } from '../../src/usage.ts';
-import { CARRY_ON_BACK, CARRY_ON_MOVED, type UsageSink } from '../../src/runner.ts';
+import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
 const MIN = 60_000;
 const START = Date.parse('2026-10-26T12:00:00.000Z');
@@ -31,20 +32,34 @@ function room(pct: number, resetsIn?: number, blocked = false): Account['usage']
   };
 }
 
-function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean } = {}) {
+function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; experiments?: Record<string, boolean> } = {}) {
   const fake = new FakeAccounts(o.accounts ?? withCodex());
   const records: [string, UsageReading][] = [];
   const usage: UsageSink = { record: (id, r) => void records.push([id, r]) };
+  // The registry's SignInState, as far as the runner sees it: a refusal
+  // marks the login signed out in the list, a turn that worked clears it.
+  const signInLog: string[] = [];
+  const signIn: SignInSink = {
+    noteRefused: (id) => {
+      signInLog.push(`refused ${id}`);
+      fake.base = fake.base.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
+    },
+    noteWorked: (id) => void signInLog.push(`worked ${id}`),
+    onChange: () => () => {},
+  };
   const copies: string[][] = [];
-  const h = makeHarness(undefined, o.pools ? { pools: o.pools } : {}, {
+  const home = tmpDir();
+  if (o.experiments) fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: o.experiments }));
+  const h = makeHarness(home, o.pools ? { pools: o.pools } : {}, {
     accounts: fake,
     usage,
+    signIn,
     copyTranscript: (fc, tc, f, t, sid) => (copies.push([fc, tc, f, t, sid]), o.copy ?? true),
   });
   const setUsage = (id: string, usage: Account['usage']) => {
     fake.base = fake.base.map((a) => (a.id === id ? { ...a, usage } : a));
   };
-  return { ...h, fake, records, copies, setUsage };
+  return { ...h, fake, records, copies, setUsage, signInLog };
 }
 
 const notes = (h: { events(id: string): any[] }, id: string): string[] => h.events(id).filter((e) => e.type === 'system.note').map((e) => e.text);
@@ -96,6 +111,273 @@ test('naming a model picks its provider: claude-opus-5-5 with no account never l
   assert.equal(luna.model, 'gpt-6-luna');
 });
 
+test("a mixed pool's new thread goes on the provider the picker's pick was under", () => {
+  const h = poolHarness({ pools: [{ id: 'mix', title: 'Mix', accountIds: ['claude-main', 'codex-main'] }] });
+  assert.equal(h.runner.create({ text: 'x', poolId: 'mix' }).thread.provider, 'claude', 'none named: the pool\'s first');
+  const codex = h.runner.create({ text: 'y', poolId: 'mix', provider: 'codex' }).thread;
+  assert.equal(codex.provider, 'codex');
+  assert.equal(codex.accountId, 'codex-main');
+  // Only with a pool: a provider alone doesn't pick one.
+  assert.equal(h.runner.create({ text: 'z', provider: 'codex' }).thread.provider, 'claude');
+});
+
+function listedLogin(id: string, provider: Provider, models?: ModelChoice[], pct = 90): Account {
+  return { id, provider, title: id, configDir: `/tmp/${id}`, ...(models ? { models } : {}), usage: room(pct) };
+}
+
+function modelChoice(id: string, model = id): ModelChoice {
+  return { id, model, title: id };
+}
+
+test('a named model uses the login listing it even when another login of that provider has more room', () => {
+  const cases = [
+    ['codex', 'gpt-luna', 'gpt-sol'],
+    ['claude', 'claude-fable', 'claude-opus'],
+    ['grok', 'grok-4.7', 'grok-4.5'],
+    ['antigravity', 'gemini-pro', 'gemini-flash'],
+    ['opencode', 'gpt-open', 'open/other'],
+  ] as const;
+  for (const [provider, wanted, other] of cases) {
+    const adapter = new FakeAdapter(provider);
+    const h = makeHarness(undefined, {}, {
+      adapters: { [provider]: adapter },
+      accounts: new FakeAccounts([
+        listedLogin('more-room', provider, [modelChoice(other)]),
+        listedLogin('unknown-list', provider),
+        listedLogin('offers-model', provider, [modelChoice(wanted)], 35),
+      ]),
+    });
+    const thread = h.runner.create({ text: 'Start', model: wanted }).thread;
+    assert.equal(thread.accountId, 'offers-model', provider);
+    assert.equal(thread.poolId, provider);
+    assert.equal(thread.model, wanted);
+    assert.equal(adapter.last.opts.model, wanted);
+  }
+});
+
+test('an OpenCode pool or picker hint disambiguates model ids shared with direct logins', () => {
+  const gpt = modelChoice('gpt-shared');
+  const claude = modelChoice('claude-shared');
+  const open = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, { pools: [
+    { id: 'mixed', title: 'Mixed', accountIds: ['claude', 'codex', 'open'] },
+    { id: 'open', title: 'Open', accountIds: ['open'] },
+  ] }, {
+    adapters: { claude: new FakeAdapter(), codex: new FakeAdapter('codex'), opencode: open },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [claude]),
+      listedLogin('codex', 'codex', [gpt]),
+      listedLogin('open', 'opencode', [claude, gpt]),
+    ]),
+  });
+  for (const [choice, direct] of [[gpt, 'codex'], [claude, 'claude']] as const) {
+    assert.equal(h.runner.create({ text: 'Mobile', model: choice.id }).thread.accountId, direct);
+    for (const selection of [{ poolId: 'open' }, { poolId: 'mixed', provider: 'opencode' as const }, { accountId: 'open' }]) {
+      const thread = h.runner.create({ text: 'Mac', model: choice.id, ...selection }).thread;
+      assert.equal(thread.accountId, 'open');
+      assert.equal(thread.model, choice.id);
+      assert.equal(open.last.opts.model, choice.id);
+    }
+  }
+  h.runner.noteRanDry('open');
+  const outOfRoom = h.runner.create({ text: 'Mac', poolId: 'mixed', provider: 'opencode', model: gpt.id }).thread;
+  assert.equal(outOfRoom.accountId, 'open', 'the first turn keeps the chosen provider when there is no matching login with room');
+  assert.equal(open.last.opts.model, gpt.id);
+});
+
+test('an implicit model pick can leave a pool of the right provider that has no login offering it', () => {
+  const h = poolHarness({
+    accounts: [listedLogin('default', 'codex', [modelChoice('gpt-default')]), listedLogin('elsewhere', 'codex', [modelChoice('gpt-special')])],
+    pools: [
+      { id: 'default', title: 'Default', accountIds: ['default'] },
+      { id: 'elsewhere', title: 'Elsewhere', accountIds: ['elsewhere'] },
+    ],
+  });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-special' }).thread;
+  assert.equal(thread.poolId, 'elsewhere');
+  assert.equal(thread.accountId, 'elsewhere');
+  assert.equal(thread.model, 'gpt-special');
+  const named = h.runner.create({ text: 'Start', poolId: 'default', model: 'gpt-special' }).thread;
+  assert.equal(named.poolId, 'default');
+  assert.equal(named.accountId, 'default');
+  assert.equal(named.model, undefined);
+});
+
+test('model selection keeps folder and pool order, skips out-of-room matches and honors an explicit pool', () => {
+  const cwd = tmpDir();
+  const wanted = modelChoice('fable', 'claude-fable-full');
+  const regular = listedLogin('regular', 'claude', [wanted], 60);
+  const folder = listedLogin('folder', 'claude', [wanted], 10);
+  const noModel = listedLogin('no-model', 'claude', [modelChoice('sonnet')]);
+  const otherProvider = listedLogin('codex', 'codex', [modelChoice('gpt-sol')]);
+  const h = poolHarness({
+    accounts: [regular, folder, noModel, otherProvider],
+    pools: [
+      { id: 'regular', title: 'Regular', accountIds: ['no-model', 'regular'] },
+      { id: 'folder', title: 'Folder', accountIds: ['no-model', 'codex', 'folder'], folders: [cwd] },
+      { id: 'also', title: 'Also', accountIds: ['regular'] },
+    ],
+  });
+  writeRunnerJson(h.home, { defaults: { poolId: 'also' } });
+  const request = { text: 'Start', cwd, model: wanted.model };
+  assert.equal(h.runner.create(request).thread.poolId, 'folder', 'folder wins over saved pool and room elsewhere');
+  assert.equal(h.adapter.last.opts.account.id, 'folder');
+  h.setUsage('folder', room(0, 30, true));
+  const startsElsewhere = h.runner.create(request).thread;
+  assert.equal(startsElsewhere.poolId, 'regular', 'the first other eligible pool wins');
+  assert.equal(startsElsewhere.accountId, 'regular');
+  const stays = h.runner.create({ ...request, poolId: 'folder' }).thread;
+  assert.equal(stays.poolId, 'folder');
+  assert.equal(stays.accountId, 'folder', 'the first turn keeps the only match in the named pool');
+  assert.equal(h.adapter.last.opts.account.id, 'folder');
+  assert.equal(h.adapter.last.opts.model, wanted.model);
+});
+
+test('matching logins keep room and last-used preference, including when a login signs out', () => {
+  const wanted = modelChoice('claude-fable');
+  const first = listedLogin('first', 'claude', [wanted], 40);
+  const preferred = listedLogin('preferred', 'claude', [wanted], 40);
+  const mostRoom = listedLogin('most-room', 'claude', [wanted], 90);
+  const h = poolHarness({ accounts: [first, preferred, { ...mostRoom, signedOut: true }] });
+  writeRunnerJson(h.home, { defaults: { accountId: 'preferred' } });
+  const request = { text: 'Start', model: wanted.id };
+  assert.equal(h.runner.create(request).thread.accountId, 'preferred');
+  h.setUsage('preferred', room(0.5));
+  assert.equal(h.runner.create(request).thread.accountId, 'first');
+});
+
+test('unlisted native models try an unprobed login before falling back to the pool default', () => {
+  const cold = listedLogin('cold', 'codex', undefined, 20);
+  const warm = listedLogin('warm', 'codex', [modelChoice('gpt-listed')]);
+  const h = poolHarness({ accounts: [...withCodex().filter((a) => a.provider === 'claude'), warm, cold] });
+  const request = { text: 'Start', model: 'gpt-before-probe' };
+  const first = h.runner.create(request).thread;
+  assert.equal(first.accountId, 'cold');
+  assert.equal(first.model, 'gpt-before-probe');
+  h.fake.base = h.fake.base.map((a) => a.id === 'cold' ? { ...a, models: [modelChoice('gpt-different')] } : a);
+  const fallback = h.runner.create(request).thread;
+  assert.equal(fallback.accountId, 'claude-main');
+  assert.equal(fallback.model, undefined);
+  assert.match(notes(h, fallback.id)[0], /gpt-before-probe isn't a Claude model/);
+});
+
+test('a cold OpenCode list defers ambiguous names and retries a failed probe without creating a thread', async () => {
+  const open = new FakeAdapter('opencode');
+  let finishProbe!: (models: ModelChoice[]) => void;
+  let probes = 0;
+  open.models = async () => {
+    if (++probes === 1) throw new Error('CLI not ready');
+    return new Promise((resolve) => { finishProbe = resolve; });
+  };
+  const claude = new FakeAdapter();
+  const codex = new FakeAdapter('codex');
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, codex, opencode: open },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [modelChoice('opus', 'claude-open')]),
+      listedLogin('claude-cold', 'claude'),
+      listedLogin('codex', 'codex', [modelChoice('gpt-other')]),
+      listedLogin('open', 'opencode'),
+    ]),
+  });
+  await tick();
+  const requests = ['gpt-open', 'claude-open', 'claude-cold-open'].map((model) => ({ text: 'Start', model }));
+  const starts = [...requests, { ...requests[0], accountId: 'open' }].map((request) => h.runner.createAfterModelProbe(request));
+  await tick();
+  assert.equal(probes, 2);
+  assert.equal(h.runner.list().length, 0);
+  assert.equal(claude.sessions.length + codex.sessions.length + open.sessions.length, 0);
+  finishProbe(requests.map(({ model }) => modelChoice(model)));
+  const created = await Promise.all(starts);
+  assert.deepEqual(created.map(({ thread }) => thread.accountId), ['open', 'open', 'open', 'open']);
+  assert.deepEqual(created.map(({ thread }) => thread.model), [...requests.map((r) => r.model), requests[0].model]);
+  assert.equal(open.sessions.length, 4);
+});
+
+test('a create waits for the OpenCode deadline before returning busy without a thread', async () => {
+  const open = new FakeAdapter('opencode');
+  open.models = async () => new Promise(() => {});
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude: new FakeAdapter(), opencode: open },
+    accounts: new FakeAccounts([listedLogin('claude', 'claude'), listedLogin('open', 'opencode')]),
+  });
+  const create = h.runner.createAfterModelProbe({ text: 'Start', model: 'gpt-open' });
+  let failed = false;
+  const rejects = assert.rejects(create, (e: RpcError) => {
+    failed = true;
+    return e.code === -32020 && /model lists/.test(e.message);
+  });
+  await tick();
+  assert.equal(failed, false);
+  h.clock.advance(MODEL_LIST_TIMEOUT_MS);
+  await rejects;
+  assert.equal(h.runner.list().length, 0);
+  assert.equal(open.sessions.length, 0);
+});
+
+test('a successfully fetched empty list offers no models', () => {
+  const h = poolHarness({
+    accounts: [listedLogin('empty', 'codex', []), listedLogin('cold', 'codex', undefined, 10)],
+  });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-unlisted' }).thread;
+  assert.equal(thread.accountId, 'cold');
+  const pinned = h.runner.create({ text: 'Start', accountId: 'empty', model: 'gpt-unlisted' }).thread;
+  assert.equal(pinned.model, undefined);
+});
+
+test('an unlisted ACP model is never passed through to Claude', () => {
+  const grok = new FakeAdapter('grok');
+  const accounts = new FakeAccounts([listedLogin('claude', 'claude'), listedLogin('grok', 'grok')]);
+  const h = makeHarness(undefined, {}, { adapters: { claude: new FakeAdapter(), grok }, accounts });
+  const request = { text: 'Start', model: 'grok-4' };
+  assert.throws(() => h.runner.create(request), /model lists/);
+  const pinned = h.runner.create({ ...request, accountId: 'claude' }).thread;
+  assert.equal(pinned.model, undefined);
+  accounts.learn('grok', { models: [modelChoice(request.model)] });
+  assert.equal(h.runner.create(request).thread.accountId, 'grok');
+  accounts.learn('grok', { models: [] });
+  const stale = h.runner.create(request).thread;
+  assert.equal(stale.accountId, 'claude');
+  assert.equal(stale.model, undefined);
+  assert.match(notes(h, stale.id)[0], /grok-4 isn't a Claude model/);
+});
+
+test('an exact picker id beats a resolved alias on a login of the same provider', () => {
+  const h = poolHarness({ accounts: [
+    listedLogin('alias', 'codex', [modelChoice('gpt-mini', 'gpt-special')]),
+    listedLogin('exact', 'codex', [modelChoice('gpt-special', 'gpt-special-version')], 20),
+  ] });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-special' }).thread;
+  assert.equal(thread.accountId, 'exact');
+  assert.equal(h.codex.last.opts.model, 'gpt-special');
+});
+
+test('an unpooled login can run a named model after pooled matches are considered', () => {
+  const model = modelChoice('gpt-special');
+  const h = poolHarness({
+    accounts: [
+      listedLogin('pooled', 'codex', [model]),
+      listedLogin('unpooled', 'codex', [model]),
+      { ...listedLogin('noted', 'codex', [model]), note: 'Work only' },
+      { ...listedLogin('signed-out', 'codex', [model]), signedOut: true },
+    ],
+    pools: [{ id: 'default', title: 'Default', accountIds: ['pooled'] }],
+  });
+  const request = { text: 'Start', model: model.id };
+  assert.equal(h.runner.create(request).thread.accountId, 'pooled');
+  h.fake.learn('pooled', { models: [modelChoice('gpt-other')] });
+  const thread = h.runner.create(request).thread;
+  assert.equal(thread.accountId, 'unpooled');
+  assert.equal(thread.poolId, undefined);
+  assert.equal(thread.model, model.id);
+  assert.equal(h.runner.create({ ...request, poolId: 'default' }).thread.accountId, 'pooled');
+  h.cfg.pools = [{ id: 'empty', title: 'Empty', accountIds: ['gone'] }];
+  assert.equal(h.runner.create(request).thread.accountId, 'unpooled', 'works when there are no usable pools');
+  h.cfg.pools = [{ id: 'default', title: 'Default', accountIds: ['pooled'] }];
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'unpooled');
+  assert.equal(h.runner.create(request).thread.accountId, 'pooled', 'respects signed-out and work-only logins');
+});
+
 test("a folder named in a pool's folders starts its threads there; a named pool is remembered", () => {
   const convex = tmpDir();
   const pools: Pool[] = [
@@ -142,6 +424,127 @@ test('before a turn: a login under the minimum moves the thread, carrying the tr
   assert.equal(n[1], 'Resumed the session on main@example.com, with the whole conversation.');
   assert.equal(h.runner.get(thread.id).accountId, 'claude-main');
   assert.equal(h.runner.get(thread.id).poolId, 'claude', 'still a pool thread');
+});
+
+test('before a later turn, an explicit picker id moves only to a login offering that picker id', async () => {
+  const wanted = modelChoice('gpt-special', 'gpt-special-version');
+  const h = poolHarness({ accounts: [
+    listedLogin('initial', 'codex', [wanted]),
+    listedLogin('alias', 'codex', [modelChoice('gpt-mini', wanted.id)], 80),
+    listedLogin('matching', 'codex', [wanted], 40),
+  ] });
+  const { thread } = h.runner.create({ text: 'Start', model: wanted.id });
+  h.codex.last.init();
+  h.codex.last.result();
+  h.setUsage('initial', room(0));
+  h.runner.send(thread.id, 'Next');
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'matching');
+  assert.equal(h.codex.last.opts.model, wanted.id);
+});
+
+test('an explicit OpenCode model waits through a usage limit and restart while Codex has room', async () => {
+  const open = new FakeAdapter('opencode');
+  const codex = new FakeAdapter('codex');
+  const id = 'gpt-shared';
+  const accounts = new FakeAccounts([
+    listedLogin('codex', 'codex', [modelChoice(id)]),
+    { ...listedLogin('open', 'opencode', [modelChoice(id)]), usage: room(80, 60) },
+  ]);
+  const h = makeHarness(undefined, { pools: [{ id: 'mix', title: 'Mix', accountIds: ['codex', 'open'] }] }, {
+    adapters: { codex, opencode: open }, accounts,
+  });
+  const thread = h.runner.create({ text: 'Start', poolId: 'mix', provider: 'opencode', model: id }).thread;
+  open.last.init();
+  accounts.base[1] = { ...accounts.base[1], usage: room(0, 60, true) };
+  limit(open.last);
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'open');
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'open');
+  assert.equal(codex.sessions.length, 0);
+  h.runner.flush();
+  const restarted = h.restart();
+  restarted.clock.advance(62 * MIN);
+  await tick();
+  assert.equal(restarted.runner.get(thread.id).accountId, 'open');
+  assert.ok(restarted.runner.get(thread.id).waitingForRoom);
+  accounts.base[1] = { ...accounts.base[1], usage: room(90) };
+  restarted.runner.accountsChanged();
+  restarted.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(restarted.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(restarted.runner.get(thread.id).accountId, 'open');
+  assert.equal(open.last.opts.model, id);
+  assert.equal(codex.sessions.length, 0);
+});
+
+test('a refused Claude login skips logins missing its explicit model', async () => {
+  const wanted = modelChoice('claude-special');
+  const h = poolHarness({ accounts: [
+    listedLogin('initial', 'claude', [wanted]),
+    listedLogin('unsupported', 'claude', [modelChoice('sonnet')], 80),
+    listedLogin('matching', 'claude', [wanted], 40),
+  ] });
+  const { thread } = h.runner.create({ text: 'Start', model: wanted.id });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'matching');
+  assert.equal(h.adapter.last.opts.model, wanted.id);
+});
+
+for (const action of ['send', 'limit', 'auth'] as const) {
+  for (const selection of ['create', 'update'] as const) {
+    test(`an Opus choice made at ${selection} before catalogs load still moves after ${action}`, async () => {
+      const h = poolHarness({ accounts: [
+        listedLogin('initial', 'claude'),
+        listedLogin('resolved-only', 'claude', undefined, 80),
+        listedLogin('matching', 'claude', undefined, 40),
+      ] });
+      const thread = h.runner.create({ text: 'Start', ...(selection === 'create' ? { model: 'opus' } : {}) }).thread;
+      h.adapter.last.init();
+      if (selection === 'update') h.runner.update({ threadId: thread.id, model: 'opus' });
+      const opus = modelChoice('opus', 'claude-opus-4-6');
+      h.runner.learnAccount('initial', { models: [opus] });
+      h.runner.learnAccount('resolved-only', { models: [modelChoice('other-picker-id', 'opus')] });
+      h.runner.learnAccount('matching', { models: [opus] });
+      if (action === 'send') {
+        h.adapter.last.result();
+        h.setUsage('initial', room(0));
+        h.runner.send(thread.id, 'Next');
+      } else if (action === 'limit') {
+        limit(h.adapter.last);
+      } else {
+        h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+      }
+      await tick();
+      assert.equal(h.runner.get(thread.id).accountId, 'matching');
+      assert.equal(h.adapter.last.opts.model, 'opus');
+    });
+  }
+}
+
+test('choosing a model on an existing pool thread changes login, and clearing it restores default spillover', async () => {
+  const wanted = modelChoice('gpt-special');
+  const h = poolHarness({
+    accounts: [
+      listedLogin('general', 'codex', [modelChoice('gpt-general')]),
+      listedLogin('special', 'codex', [wanted], 40),
+    ],
+  });
+  const { thread } = h.runner.create({ text: 'Start' });
+  h.codex.last.init();
+  h.codex.last.result();
+  await tick();
+  const selected = h.runner.update({ threadId: thread.id, model: wanted.id }).thread;
+  assert.equal(selected.accountId, 'special');
+  assert.equal(selected.model, wanted.id);
+  h.runner.update({ threadId: thread.id, model: null });
+  h.setUsage('special', room(0));
+  h.runner.send(thread.id, 'Next');
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'general');
+  assert.equal(h.codex.last.opts.model, undefined);
 });
 
 test('before a turn: a failed copy falls back to the handoff note; a login with room stays put', async () => {
@@ -295,6 +698,155 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
   assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
   assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+test('a turn refused as signed out marks the login, moves the pool thread and carries on; a pinned thread stays put (14 Nov)', async () => {
+  const h = poolHarness();
+  h.setUsage('claude-main', room(80, 300));
+  h.setUsage('claude-3', room(40, 120));
+  const { thread } = h.runner.create({ text: 'Nightly retro' });
+  assert.equal(thread.accountId, 'claude-main');
+  const s = h.adapter.last;
+  s.init();
+  s.result('failed', undefined, 'Failed to authenticate: this login reached its time limit and cannot be renewed.', { errorKind: 'auth' });
+  await tick();
+  assert.deepEqual(h.signInLog, ['refused claude-main']);
+  assert.equal(h.records.length, 0, 'not a usage limit');
+  const s2 = h.adapter.last;
+  assert.notEqual(s2, s);
+  assert.equal(s2.opts.account.id, 'claude-3');
+  assert.equal(s2.sent[0].text, CARRY_ON_SIGNED_OUT);
+  assert.equal(notes(h, thread.id)[0], 'Moved to three@example.com: main@example.com is signed out.');
+  s2.init();
+  s2.result();
+  await tick();
+  assert.deepEqual(h.signInLog, ['refused claude-main', 'worked claude-3']);
+  // A new thread never starts on the signed-out login, room or not.
+  h.setUsage('claude-main', room(100, 300));
+  assert.equal(h.runner.create({ text: 'y' }).thread.accountId, 'claude-3');
+  // Pinned to it: no move, the banner's sign-in is the way on.
+  const pinned = h.runner.create({ text: 'z', accountId: 'claude-main' }).thread;
+  const p = h.adapter.last;
+  p.init();
+  p.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  await tick();
+  assert.equal(h.adapter.last, p);
+  assert.equal(h.runner.get(pinned.id).accountId, 'claude-main');
+  assert.equal(h.runner.get(pinned.id).status, 'error');
+});
+
+test('a refused Codex login leaves its pool thread where it is: only Claude refusals are remembered, so a move could bounce for ever', async () => {
+  const two: Account = { id: 'codex-2', provider: 'codex', title: 'codex-two@example.com', configDir: '/tmp/codex-two' };
+  const pools: Pool[] = [{ id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] }];
+  const h = poolHarness({ accounts: [...withCodex(), two], pools });
+  h.setUsage('codex-main', room(80, 300));
+  h.setUsage('codex-2', room(60, 300));
+  const { thread } = h.runner.create({ text: 'x', poolId: 'codex' });
+  const was = h.runner.get(thread.id).accountId;
+  const s = h.codex.last;
+  s.init();
+  s.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  await tick();
+  assert.equal(h.codex.last, s, 'no carry-on');
+  assert.equal(h.runner.get(thread.id).accountId, was);
+  assert.equal(h.runner.get(thread.id).status, 'error');
+  assert.deepEqual(notes(h, thread.id), []);
+});
+
+test('a scheduled run moved off a signed-out login keeps its way back to the archive', async () => {
+  const h = poolHarness();
+  h.setUsage('claude-main', room(80, 300));
+  h.setUsage('claude-3', room(40, 120));
+  const { thread } = h.runner.create({ text: 'Check for a reply' });
+  let s = h.adapter.last;
+  s.init();
+  s.result();
+  await tick();
+  h.runner.update({ threadId: thread.id, archived: true });
+  h.runner.send(thread.id, 'Check for a reply', [], { origin: 'schedule', scheduleId: 'sch_1' });
+  assert.equal(h.runner.get(thread.id).archivedAt, undefined, 'out for the run');
+  s = h.adapter.last;
+  s.init();
+  s.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  await tick();
+  const s2 = h.adapter.last;
+  assert.notEqual(s2, s);
+  assert.equal(s2.opts.account.id, 'claude-3');
+  s2.init();
+  s2.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s2.text('m1', 'Nothing new.');
+  s2.result();
+  await tick();
+  assert.ok(h.runner.get(thread.id).archivedAt, 'the carried-on run found nothing, so back it goes');
+});
+
+test("a nested thread moved off a signed-out login doesn't hand its starter the held reports early", async () => {
+  const h = poolHarness({ experiments: { nestedThreads: true } });
+  h.setUsage('claude-main', room(80, 300));
+  h.setUsage('claude-3', room(40, 120));
+  const parent = h.runner.create({ text: 'Port the app', accountId: 'claude-3' }).thread.id;
+  h.adapter.last.init();
+  h.adapter.last.result();
+  await tick();
+  const started = { kind: 'thread' as const, label: 'Agent', threadId: parent };
+  const a = h.runner.create({ text: 'Build the pane', startedBy: started }).thread.id;
+  const sa = h.adapter.last;
+  sa.init();
+  const b = h.runner.create({ text: 'Wire sign-in', accountId: 'claude-3', startedBy: started }).thread.id;
+  h.adapter.last.init();
+  const before = userMessages(h, parent).length;
+  assert.equal(h.runner.send(parent, `[Sent by the agent in the thread "${h.runner.get(b).title}" (${b.slice(0, 8)})]\n\nHalfway there.`).held, true);
+  assert.equal(h.runner.get(a).accountId, 'claude-main');
+  sa.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  await tick();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3', 'a carried on on the other login');
+  assert.equal(userMessages(h, parent).length, before, 'still held: a is still working');
+});
+
+test('a schedule pinned to a signed-out login runs on a pool holding it, and says so (16 Nov)', () => {
+  const two: Account = { id: 'claude-2', provider: 'claude', title: 'work@example.com', configDir: '/tmp/two' };
+  const pools: Pool[] = [
+    { id: 'claude', title: 'Claude', accountIds: ['claude-main', 'claude-3'] },
+    { id: 'work', title: 'Work', accountIds: ['claude-2'] },
+  ];
+  const h = poolHarness({ accounts: [...withCodex(), two], pools });
+  h.setUsage('claude-main', room(80));
+  h.setUsage('claude-3', room(60));
+  h.fake.base = h.fake.base.map((a) => (a.id === 'claude-main' || a.id === 'claude-2' ? { ...a, signedOut: true } : a));
+  const { thread } = h.runner.create({ text: 'Nightly retro', accountId: 'claude-main', model: 'opus', origin: 'schedule', scheduleId: 's1' });
+  assert.equal(thread.accountId, 'claude-3');
+  assert.equal(thread.poolId, 'claude');
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+  const note = h.events(thread.id).find((e) => e.type === 'system.note' && e.login);
+  assert.equal(note?.text, 'Moved to three@example.com: main@example.com is signed out.');
+  // Alone in its pool (Convex work only): nowhere else to go, so it stays
+  // pinned and its banner offers the sign-in.
+  const alone = h.runner.create({ text: 'Daily brief', accountId: 'claude-2', origin: 'schedule', scheduleId: 's2' }).thread;
+  assert.equal(alone.accountId, 'claude-2');
+  assert.equal(alone.poolId, undefined);
+  // Mike pinning a thread himself is his call: no stand-in.
+  const mine = h.runner.create({ text: 'x', accountId: 'claude-main' }).thread;
+  assert.equal(mine.accountId, 'claude-main');
+  // Signed in: the schedule's own login, as pinned.
+  h.fake.base = h.fake.base.map((a) => (a.id === 'claude-main' ? { ...a, signedOut: undefined } : a));
+  assert.equal(h.runner.create({ text: 'y', accountId: 'claude-main', origin: 'schedule', scheduleId: 's1' }).thread.accountId, 'claude-main');
+});
+
+test('before a turn: a pool thread on a signed-out login moves first', async () => {
+  const h = poolHarness();
+  h.setUsage('claude-main', room(80));
+  h.setUsage('claude-3', room(90));
+  const { thread } = h.runner.create({ text: 'x' });
+  assert.equal(thread.accountId, 'claude-3');
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  h.fake.base = h.fake.base.map((a) => (a.id === 'claude-3' ? { ...a, signedOut: true } : a));
+  h.runner.send(thread.id, 'next');
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'claude-main');
+  assert.equal(notes(h, thread.id)[0], 'Moved to main@example.com: three@example.com is signed out.');
 });
 
 test('a carry-on that runs dry too moves on again while another login in the pool has room', async () => {
@@ -700,7 +1252,8 @@ test('spill: with no Claude login left, a mixed pool moves the thread to Codex a
   const h = poolHarness({ pools });
   h.cfg.defaults.models = { codex: 'gpt-6-luna' };
   h.setUsage('claude-3', room(50, 60));
-  const { thread } = h.runner.create({ text: 'x', model: 'claude-opus-5-5' });
+  h.cfg.defaults.model = 'claude-opus-5-5';
+  const { thread } = h.runner.create({ text: 'x' });
   assert.equal(thread.poolId, 'mixed');
   assert.equal(thread.provider, 'claude');
   h.adapter.last.init();

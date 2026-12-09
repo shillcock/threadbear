@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import { readYearToken } from '../../year-token.ts';
 import { denySecrets } from '../../secrets-guard.ts';
-import { CONFINED_NO_SANDBOX, sandboxSpawner, type SandboxConfig } from '../../sandbox.ts';
+import { denyWaitLoop } from '../../wait-loops.ts';
 import os from 'node:os';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import type { HookInput, McpServerConfig, ModelInfo, Options, PermissionResult, Query, SDKControlGetContextUsageResponse, SDKUserMessage, PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
@@ -8,7 +9,7 @@ import type { Account, ContextUsage, EffortLevel, ModelChoice, PermissionMode, Q
 import { isEffortLevel } from '../../protocol.ts';
 import fs from 'node:fs';
 import type { AgentAdapter, AgentSession, RewindRequest, RewindResult, SessionSink, StartSessionOptions, UserInput } from '../types.ts';
-import { RewindRefusedError } from '../types.ts';
+import { MODEL_LIST_TIMEOUT_MS, RewindRefusedError } from '../types.ts';
 import type { SlashCommand } from '../../slash-commands.ts';
 import { frontmatter } from '../../claude-trust.ts';
 import { cutPointBefore, sessionTranscriptPath } from '../../transcripts.ts';
@@ -22,7 +23,9 @@ import { codeWriteNote, codeWriteReason, runsAsCodeByName, type CodeWrite } from
 import path from 'node:path';
 import { RUNNER_VERSION } from '../../config.ts';
 import { stripModelSuffix } from '../../accounts.ts';
-import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
+import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
+import { missingFileLinks } from '../../highlights.ts';
+import { HELPER_REPORT, coordinatorTool, isHelperQuestionTool } from './coordinator.ts';
 
 // Variables a parent Claude Code session sets for its own children. If the
 // runner was started from inside one (tests, a terminal in T3), they would
@@ -43,12 +46,27 @@ const INHERITED_SESSION_VARS = [
   'AI_AGENT',
 ];
 
-export function cliEnv(account: Account, base: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
+export function cliEnv(account: Account, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...base };
   for (const k of INHERITED_SESSION_VARS) delete env[k];
   if (account.id === 'claude-main') delete env.CLAUDE_CONFIG_DIR;
   else env.CLAUDE_CONFIG_DIR = account.configDir;
+  // A login's own year-long token (year-token.ts), or none: never one from
+  // the runner's environment, which would run this login as another.
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  if (account.provider === 'claude') {
+    const token = readYearToken(account.configDir);
+    if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token.token;
+  }
   env.CLAUDE_AGENT_SDK_CLIENT_APP = `threadbear-runner/${RUNNER_VERSION}`;
+  // On Windows, Claude Code gives the model a PowerShell tool beside Bash.
+  // The runner's guards (the secrets guard, approvals, what a limited
+  // thread may run) read Bash commands by that name, so a PowerShell call
+  // would pass them unread. Off until they read PowerShell too (the 9 Nov
+  // audit, docs/gpui-port/runner-windows.md).
+  if (platform === 'win32') env.CLAUDE_CODE_USE_POWERSHELL_TOOL = '0';
+  // And no program run from the folder by name, as cmd.exe would (main.ts).
+  if (platform === 'win32') env.NoDefaultCurrentDirectoryInExePath = '1';
   return env;
 }
 
@@ -128,10 +146,6 @@ export type ClaudeAdapterDeps = {
   neverAsk?: Set<string>;
   // One reply (needs.ts), read when a session starts, as its end_turn is.
   oneReply?: () => boolean;
-  // The container a thread in this folder runs its CLI in, if any
-  // (sandbox.ts). Only a thread's own session; the model and command
-  // probes run as before.
-  sandboxFor?: (cwd: string) => SandboxConfig | undefined;
 };
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -143,9 +157,6 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   start(opts: StartSessionOptions, sink: SessionSink): AgentSession {
-    // A thread shut in a sandbox never starts outside one, even if its
-    // folder has stopped being in one since (a link put in its place).
-    if (opts.confined && !this.deps.sandboxFor?.(opts.cwd)) throw new Error(CONFINED_NO_SANDBOX(opts.cwd));
     const s = new ClaudeSession(opts, sink, this.deps);
     s.start();
     return s;
@@ -154,7 +165,8 @@ export class ClaudeAdapter implements AgentAdapter {
   // Asks the account's CLI what its model picker offers. Starting the CLI
   // with no prompt is enough: it answers initialize without a turn (under
   // a second, no tokens), and is closed straight after.
-  async models(account: Account): Promise<ModelChoice[]> {
+  async models(account: Account, signal = AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)): Promise<ModelChoice[]> {
+    signal.throwIfAborted();
     const { deps } = this;
     const never = { async *[Symbol.asyncIterator]() { await new Promise<never>(() => {}); } } as AsyncIterable<SDKUserMessage>;
     const abort = new AbortController();
@@ -169,10 +181,14 @@ export class ClaudeAdapter implements AgentAdapter {
     };
     const queryFn = deps.queryFn ?? sdkQuery;
     const q = queryFn({ prompt: never, options });
+    const cancelled = Promise.withResolvers<never>();
+    const onAbort = () => cancelled.reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const init = await q.initializationResult();
+      const init = await Promise.race([q.initializationResult(), cancelled.promise]);
       return modelChoices(init.models ?? []);
     } finally {
+      signal.removeEventListener('abort', onAbort);
       try {
         q.close();
       } catch {
@@ -214,7 +230,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
   }
 
-  // An edit of an earlier message (docs/protocol.md, "Editing a message").
+  // An edit of an earlier message (docs/protocol/threads.md, "Editing a message").
   // The conversation is cut by the next start (resumeAt); here the
   // transcript says where, and a CLI started on the session with no turn
   // rewinds the files its checkpoints cover to how they were when the
@@ -336,7 +352,7 @@ export function cardClosedMessage(why: string | undefined): string {
 }
 
 // Tools that ask in Ask mode unless a rule allows them, for guessing which
-// of a reply's calls will ask (docs/protocol.md, "Queued calls"). Another
+// of a reply's calls will ask (docs/protocol/threads.md, "Queued calls"). Another
 // server's tools ask too (wouldAsk). A guess that's wrong costs little: a
 // listed call a rule lets through runs as it would have if Mike allowed
 // it, and one he denied is refused all the same (onQueuedCall).
@@ -388,7 +404,7 @@ class ClaudeSession implements AgentSession {
   private stderrTail: string[] = [];
   private seenTools = new Set<string>();
   // The agent's own tool calls that have no result yet, as the CLI sent
-  // them, in order: what can queue behind a card (docs/protocol.md,
+  // them, in order: what can queue behind a card (docs/protocol/threads.md,
   // "Queued calls").
   private openCalls = new Map<string, { name: string; input: Record<string, unknown> }>();
   // The cards the agent's own calls are waiting on (one at a time, but a
@@ -422,6 +438,9 @@ class ClaudeSession implements AgentSession {
   private endTurnInputs = new Map<string, unknown>();
   private doneCard = false;
   private replyAfterEnd = '';
+  // Every block of that reply, by item: a dead file link can be in any
+  // (onStop; needs.ts, missingLinksNudge).
+  private replyBlocks = new Map<string, string>();
   // Whether the agent has read a background task's notification that came
   // into the turn: from then its end_turn is behind it, so the Stop hook
   // asks for another (needs.ts, WakeRead).
@@ -443,6 +462,7 @@ class ClaudeSession implements AgentSession {
   // second is only for one the CLI kept back, and there is never a third.
   private notStarted = new Map<string, number>();
   private lifecycle = false;
+
 
   constructor(opts: StartSessionOptions, sink: SessionSink, deps: ClaudeAdapterDeps) {
     this.opts = opts;
@@ -487,33 +507,35 @@ class ClaudeSession implements AgentSession {
       hooks: {
         Stop: [{ hooks: [(input) => this.onStop(input)] }],
         PostToolUse: [{ matcher: END_TURN_FULL_NAME, hooks: [async (input) => this.onEndTurn(input)] }],
+
         // Every Edit and Write, in every mode, a sub-agent's too: where the
         // mode it ran on is recorded, and where one that writes code is
         // made to ask outside Full access (onEditCall).
         PreToolUse: [
+          ...(opts.coordinator ? [{ hooks: [async (input: HookInput) => this.onCoordinatorTool(input)] }] : []),
           // The same hook refuses a queued call Mike denied on a card
           // (onQueuedCall), before any allow rule or Auto's classifier could
           // let it through: only tools that can queue, so the rest don't
           // make a round trip per call.
           // ...and keeps the runner's token from a thread that isn't on Full
-          // access (secrets-guard.ts).
-          { matcher: [QUEUE_HOOK_MATCHER, ...SECRETS_ONLY_TOOLS].join('|'), hooks: [async (input) => this.onSecretsCall(input) ?? this.onQueuedCall(input) ?? this.onEditCall(input)] },
+          // access (secrets-guard.ts), and refuses a background wait loop,
+          // which would keep the thread from hibernating (wait-loops.ts).
+          // After onQueuedCall, which notes every call it sees.
+          { matcher: [QUEUE_HOOK_MATCHER, ...SECRETS_ONLY_TOOLS].join('|'), hooks: [async (input) => this.onSecretsCall(input) ?? this.onQueuedCall(input) ?? this.onWaitLoop(input) ?? this.onEditCall(input)] },
           // A hook's ask comes before allow rules, so it's how a folder's
           // untrusted ones stop applying once the thread leaves Full
           // (askBeforeEveryTool). Only on a session that may need it.
           ...(opts.heldGrants ? [{ hooks: [async () => (this.askEvery ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'ask' as const, permissionDecisionReason: "The folder's permission rules aren't trusted for this thread." } } : {})] }] : []),
         ],
         SessionStart: [{ hooks: [async (input) => this.onCompact(input)] }],
+
       },
       abortController: this.abort,
-      spawnClaudeCodeProcess: ((spawn, sb) => (sb ? sandboxSpawner(spawn, sb, opts.threadId) : opts.confined ? () => { throw new Error(CONFINED_NO_SANDBOX(opts.cwd)); } : spawn))(
-        groupSpawner(deps.registry, deps.log, (line) => this.stderr(line), opts.threadId),
-        deps.sandboxFor?.(opts.cwd),
-      ),
+      spawnClaudeCodeProcess: groupSpawner(deps.registry, deps.log, (line) => this.stderr(line), opts.threadId),
     };
     const servers = deps.mcpServersFor?.(opts.threadId);
     if (servers && Object.keys(servers).length) options.mcpServers = servers;
-    this.hasEndTurn = Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
+    this.hasEndTurn = opts.coordinator?.role === 'helper' ? false : Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
     if (opts.model) options.model = opts.model;
     const effort = claudeEffort(opts.effort);
     if (effort) options.effort = effort;
@@ -532,6 +554,33 @@ class ClaudeSession implements AgentSession {
     void this.pump();
   }
 
+  private onCoordinatorTool(input: HookInput): { hookSpecificOutput?: { hookEventName: 'PreToolUse'; permissionDecision?: 'deny'; permissionDecisionReason?: string; updatedInput?: Record<string, unknown> } } {
+    if (input.hook_event_name !== 'PreToolUse' || !this.opts.coordinator) return {};
+    const args = input.tool_input && typeof input.tool_input === 'object' && !Array.isArray(input.tool_input) ? input.tool_input as Record<string, unknown> : {};
+    const gate = this.coordinatorCheck(input.tool_name, args, input.agent_id, input.tool_use_id);
+    if (gate.reason) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: gate.reason } };
+    return gate.updatedInput ? { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: gate.updatedInput } } : {};
+  }
+
+  private coordinatorCheck(name: string, input: Record<string, unknown>, agentId?: string, toolUseId?: string): { reason?: string; updatedInput?: Record<string, unknown> } {
+    const host = this.opts.coordinator;
+    if (!host) return {};
+    const isHelper = host.role === 'helper' || Boolean(agentId);
+    const gate = coordinatorTool(name, input, isHelper);
+    const helperId = host.role === 'helper' ? this.opts.threadId : agentId;
+    try {
+      const reason = host.checkTool({ name, input: gate.updatedInput ?? input, agentId: helperId, toolUseId });
+      if (reason) return { reason };
+      if (isHelper && helperId && isHelperQuestionTool(name)) {
+        const qs = normaliseQuestions(input.questions);
+        if (qs.length) host.helperQuestion?.(helperId, qs);
+      }
+      return gate;
+    } catch {
+      return { reason: 'The runner could not verify this coordinator operation. Stop and report the problem; the operation was not allowed.' };
+    }
+  }
+
   private async onStop(input: HookInput): Promise<{ decision?: 'block'; reason?: string }> {
     const level = (input as { effort?: { level?: unknown } }).effort?.level;
     if (isEffortLevel(level)) this.sink.output({ kind: 'effort', level });
@@ -539,6 +588,7 @@ class ClaudeSession implements AgentSession {
     const ended = this.endTurnTaken;
     const wrote = this.wroteAfterEnd || this.messageStands;
     const asks = this.doneCard && this.wroteAfterEnd ? replyAsks(this.replyAfterEnd) : undefined;
+    const missing = !stop.stop_hook_active && this.oneReply && this.wroteAfterEnd ? missingFileLinks([...this.replyBlocks.values()].join('\n\n'), { cwd: this.opts.cwd, home: os.homedir(), exists: (p) => fs.existsSync(p) }) : [];
     this.forgetEndTurn();
     // A turn that ended in plain text leaves the runner reading the card
     // from the prose (needs.ts, needsFromText), which drops what end_turn
@@ -552,6 +602,15 @@ class ClaudeSession implements AgentSession {
     // One reply: end_turn without words after it leaves no reply, so the
     // agent is asked for it, once (the hook's own guard, stop_hook_active).
     if (ended && this.oneReply && !wrote) return { decision: 'block', reason: ONE_REPLY_WRITE_NUDGE };
+    // ...and one whose reply links a file that isn't there is sent back,
+    // once, to find it and end again: the next end_turn asks for a whole new
+    // reply (rewrite), which the apps show in this one's place as after any
+    // later card. Before the asking check, as only one nudge is sent: this
+    // one's new end_turn can carry the question's card too.
+    if (ended && missing.length) {
+      this.sink.output({ kind: 'endTurnNudge', reopen: true, rewrite: true });
+      return { decision: 'block', reason: missingLinksNudge(missing, Boolean(asks)) };
+    }
     // ...and one whose reply closes by asking for an answer, over a card that
     // said nothing was needed, is asked for the card, once. The runner is told
     // first, so the end_turn it brings isn't refused as a repeat.
@@ -574,8 +633,8 @@ class ClaudeSession implements AgentSession {
   // after a compaction, and what it adds is the first thing the agent reads.
   private onCompact(input: HookInput): { hookSpecificOutput?: { hookEventName: 'SessionStart'; additionalContext: string } } {
     if ((input as { source?: string }).source !== 'compact') return {};
-    if (!this.oneReply || !this.owedReply) return {};
-    return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: owedReplyAfterCompact(this.owedReply) } };
+    const additionalContext = [this.opts.coordinator?.context?.(), this.oneReply && this.owedReply ? owedReplyAfterCompact(this.owedReply) : undefined].filter(Boolean).join('\n\n');
+    return additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {};
   }
 
   private forgetEndTurn(): void {
@@ -586,6 +645,7 @@ class ClaudeSession implements AgentSession {
     this.endTurnCall = undefined;
     this.doneCard = false;
     this.replyAfterEnd = '';
+    this.replyBlocks.clear();
   }
 
   private onEndTurn(input: HookInput): Record<string, never> {
@@ -621,6 +681,15 @@ class ClaudeSession implements AgentSession {
     const home = this.opts.env?.THREADBEAR_HOME;
     if (!home || typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
     const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, home, typeof call.cwd === 'string' ? call.cwd : undefined);
+    return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
+  }
+
+  // A background shell that only waits (wait-loops.ts), in every mode: Full
+  // is where it's most often started, and the reason says how to wait instead.
+  private onWaitLoop(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined {
+    const call = input as { tool_name?: string; tool_input?: unknown };
+    if (typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
+    const why = denyWaitLoop(call.tool_name, call.tool_input as Record<string, unknown>);
     return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
   }
 
@@ -794,6 +863,7 @@ class ClaudeSession implements AgentSession {
               if (endTurnWantsReply(ev)) {
                 this.doneCard = (needsFromTool(this.endTurnInputs.get(ev.itemId))?.needs ?? 'nothing') === 'nothing';
                 this.replyAfterEnd = '';
+                this.replyBlocks.clear();
               } else if (this.messageStands) this.doneCard = false;
               // Only an accepted call's own card: a refused repeat's result
               // isn't ok, and its questions never showed.
@@ -803,6 +873,7 @@ class ClaudeSession implements AgentSession {
               if (this.pastEndTurn) {
                 this.wroteAfterEnd = true;
                 this.replyAfterEnd = ev.text;
+                this.replyBlocks.set(ev.itemId, ev.text);
               }
               this.owedReply = undefined;
             }
@@ -887,6 +958,11 @@ class ClaudeSession implements AgentSession {
     input: Record<string, unknown>,
     o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; toolUseID: string; title?: string; suppressAlwaysAllowRule?: boolean; agentID?: string; decisionReason?: string; decisionReasonType?: string },
   ): Promise<PermissionResult> {
+    if (this.opts.coordinator) {
+      const gate = this.coordinatorCheck(name, input, o.agentID, o.toolUseID);
+      if (gate.reason) return { behavior: 'deny', message: gate.reason, toolUseID: o.toolUseID };
+      if (gate.updatedInput) input = gate.updatedInput;
+    }
     // A subagent's tool calls stay inside its Agent call (the normaliser
     // drops them), so there's no tool.call to wait for or point at.
     const sub = Boolean(o.agentID);
@@ -917,6 +993,7 @@ class ClaudeSession implements AgentSession {
     }
     if (this.deps.neverAsk?.has(name) && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
     if (this.mode === 'full' && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
+    if (this.opts.coordinator && (sub || this.opts.coordinator.role === 'helper')) return { behavior: 'deny', message: HELPER_REPORT, toolUseID: o.toolUseID };
     // "Plan first": the plan goes to Mike as a plan card, and this call
     // waits on it like any approval. Approving it answers with the mode to
     // leave plan mode for (setMode below), as the CLI's own prompt does.
@@ -999,7 +1076,7 @@ class ClaudeSession implements AgentSession {
       default:
         return {
           behavior: 'deny',
-          message: ans.message || 'The user denied this. Ask them how to proceed.',
+          message: [ans.message || 'The user denied this. Ask them how to proceed.', ans.reviewer].filter(Boolean).join(' '),
           toolUseID: o.toolUseID,
           decisionClassification: 'user_reject',
         };
@@ -1221,7 +1298,7 @@ export function commandFile(name: string, base: string): string | undefined {
 // rules on the thread and passes them back as allowedTools after a resume.
 //
 // tb gets one rule for exactly the command that was allowed, and never the
-// CLI's suggested prefix (docs/protocol.md, "A thread's own key"): allowing
+// CLI's suggested prefix (docs/protocol/connection.md, "A thread's own key"): allowing
 // `tb new --ask x` shouldn't allow `tb new --full y` the next time.
 export function alwaysAllow(name: string, suggestions: PermissionUpdate[] | undefined, input?: Record<string, unknown>): { updates: PermissionUpdate[]; rules: string[] } {
   const updates: PermissionUpdate[] = [];

@@ -31,6 +31,7 @@ struct InboxView: View {
     @State private var composing = false
     @State private var composeText = ""
     @State private var hibernateTarget: PhoneThread?
+    @State private var renameTarget: PhoneThread?
     @State private var query = ""
     @State private var olderArchived: [PhoneThread] = []
     @State private var pocketOpen = false
@@ -80,7 +81,8 @@ struct InboxView: View {
                     }
                     let sections = model.sections
                     if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                        results(ThreadSearch(query, sections: sections, hibernating: model.hibernating, archived: model.den, olderArchived: olderArchived))
+                        results(ThreadSearch(query, sections: sections, hibernating: model.searchable(model.hibernating), archived: model.searchable(model.den),
+                                            olderArchived: model.searchable(olderArchived)))
                     } else if !model.loaded.contains(.inbox) {
                         LoadingRows()
                     }
@@ -220,6 +222,7 @@ struct InboxView: View {
                     model.composeText = nil
                 }
                 .hibernateDialog(for: $hibernateTarget)
+                .renameDialog(for: $renameTarget)
                 // Its own pull to refresh rather than .refreshable, whose spinner
                 // holds back until the list's been pulled about 190 pt: the bear
                 // blinks at 80, as in the mockup Mike picked, and letting go there
@@ -268,7 +271,8 @@ struct InboxView: View {
                 .onChange(of: model.loaded.contains(.inbox), initial: true) { _, loaded in
                     guard loaded, let id = model.scrollToThreadId else { return }
                     model.scrollToThreadId = nil
-                    let under: PhoneSection = model.sections.running.contains { $0.threadId == id } ? .running
+                    let under: PhoneSection = model.sections.coordinators.contains { $0.threadId == id } ? .coordinators
+                        : model.sections.running.contains { $0.threadId == id } ? .running
                         : model.sections.starred.contains { $0.threadId == id } ? .starred : .inbox
                     Task {
                         try? await Task.sleep(for: .milliseconds(300))
@@ -339,8 +343,8 @@ struct InboxView: View {
         } else if count != 0 {
             Section {
                 if !model.folds.isFolded(section) {
-                    if section == .starred || section == .running {
-                        rows(model.threads(section), running: section == .running, starred: section == .starred)
+                    if section == .coordinators || section == .starred || section == .running {
+                        rows(model.threads(section), running: section == .running, starred: section == .starred, coordinator: section == .coordinators)
                     } else if section == .hibernating {
                         // The scheduled ones are in the inbox list already;
                         // the snoozed ones load once it's opened.
@@ -367,6 +371,9 @@ struct InboxView: View {
             ContentUnavailableView.search(text: query.trimmingCharacters(in: .whitespaces))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
+        }
+        if !search.coordinators.isEmpty {
+            Section { rows(search.coordinators, coordinator: true) } header: { SectionHeading(title: "Coordinators", icon: "folder") }
         }
         if !search.starred.isEmpty {
             Section { rows(search.starred, starred: true) } header: { SectionHeading(title: "Starred", icon: "star") }
@@ -431,19 +438,19 @@ struct InboxView: View {
     /// and another coming, not the same row moved: a List moving one between
     /// sections redrew its old look sliding about inside the new row. The
     /// picture flying over the list (RowFlight.swift) is what travels.
-    private func rows(_ threads: [PhoneThread], running: Bool = false, starred: Bool = false) -> some View {
-        let under: PhoneSection = running ? .running : starred ? .starred : .inbox
+    private func rows(_ threads: [PhoneThread], running: Bool = false, starred: Bool = false, coordinator: Bool = false) -> some View {
+        let under: PhoneSection = coordinator ? .coordinators : running ? .running : starred ? .starred : .inbox
         return ForEach(threads.map { (key: RowFrames.row($0.threadId, under: under), thread: $0) }, id: \.key) {
-            row($0.thread, running: running, starred: starred)
+            row($0.thread, running: running, starred: starred, coordinator: coordinator)
         }
     }
 
-    @ViewBuilder private func row(_ thread: PhoneThread, running: Bool = false, scheduled: Bool = false, starred: Bool = false) -> some View {
-        // Only under Starred can a row be asleep: elsewhere it's in Hibernating.
-        let asleep = starred && InboxSections.isSnoozed(thread, now: model.now)
+    @ViewBuilder private func row(_ thread: PhoneThread, running: Bool = false, scheduled: Bool = false, starred: Bool = false, coordinator: Bool = false) -> some View {
+        // Pinned coordinator and starred rows can stay here while asleep.
+        let asleep = (starred || coordinator) && InboxSections.isSnoozed(thread, now: model.now)
         // A plain row, not a NavigationLink: the Mac's rows have no
         // chevron, and the status sits where it would go.
-        let under: PhoneSection = running ? .running : scheduled ? .hibernating : starred ? .starred : .inbox
+        let under: PhoneSection = coordinator ? .coordinators : running ? .running : scheduled ? .hibernating : starred ? .starred : .inbox
         Button { path.append(thread.threadId) } label: {
             ThreadRow(thread: thread, underRunning: running, wake: scheduled ? model.wakes[thread.threadId] : nil, asleep: asleep)
                 .reportsFrame(RowFrames.row(thread.threadId, under: under), to: model.rowFrames)
@@ -468,7 +475,7 @@ struct InboxView: View {
         }
         .swipeActions(edge: .leading) {
             if asleep {
-                Button { Task { await perform(thread, .wake) } } label: { Label("Wake", systemImage: "sun.max") }
+                Button { perform(thread, .wake) } label: { Label("Wake", systemImage: "sun.max") }
                     .tint(.accentColor)
             } else {
                 Button { hibernateTarget = thread } label: { Label("Hibernate", systemImage: "moon.zzz") }
@@ -479,13 +486,14 @@ struct InboxView: View {
         .contextMenu {
             if model.canStar { starButton(thread) }
             if asleep {
-                Button { Task { await perform(thread, .wake) } } label: { Label("Wake", systemImage: "sun.max") }
+                Button { perform(thread, .wake) } label: { Label("Wake", systemImage: "sun.max") }
             } else {
                 Button { hibernateTarget = thread } label: { Label("Hibernate…", systemImage: "moon.zzz") }
             }
             Button { model.archive(thread.threadId) } label: { Label("Archive", systemImage: "archivebox") }
+            Button { renameTarget = thread } label: { Label("Rename…", systemImage: "pencil") }
             if thread.unread || thread.needsYou {
-                Button { Task { await perform(thread, .markSeen) } } label: { Label("Mark as read", systemImage: "envelope.open") }
+                Button { perform(thread, .markSeen) } label: { Label("Mark as read", systemImage: "envelope.open") }
             }
             Button { UIPasteboard.general.string = thread.threadId } label: { Label("Copy Thread ID", systemImage: "number") }
         }
@@ -493,14 +501,14 @@ struct InboxView: View {
 
     private func starButton(_ thread: PhoneThread) -> some View {
         let starred = thread.starredAt != nil
-        return Button { Task { await perform(thread, .star(!starred)) } } label: {
+        return Button { perform(thread, .star(!starred)) } label: {
             Label(starred ? "Remove Star" : "Star", systemImage: starred ? "star.slash" : "star")
         }
     }
 
-    private func perform(_ thread: PhoneThread, _ change: ThreadChange) async {
-        guard let backend = model.backend else { return }
-        do { _ = try await backend.update(threadId: thread.threadId, change: change) } catch { model.report(error) }
+    /// Shown at once (AppModel.shown), back with why if it's refused.
+    private func perform(_ thread: PhoneThread, _ change: ThreadChange) {
+        model.change(thread.threadId, change)
     }
 }
 
@@ -519,11 +527,8 @@ private struct BringBackSwipe: ViewModifier {
     func body(content: Content) -> some View {
         content.swipeActions(edge: .trailing) {
             Button {
-                Task {
-                    guard let backend = model.backend else { return }
-                    do { _ = try await backend.update(threadId: thread.threadId, change: view == .den ? .unarchive : .wake) }
-                    catch { model.report(error) }
-                }
+                // Gone from this list at once, back with why if it's refused.
+                model.change(thread.threadId, view == .den ? .unarchive : .wake)
             } label: {
                 Label(view == .den ? "Back to inbox" : "Wake", systemImage: view == .den ? "tray.and.arrow.up" : "sun.max")
             }
@@ -545,7 +550,7 @@ private struct StartingRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            ProjectTiles(projects: [])
+            ProjectTiles(projects: [], runnerId: "")
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.body)
@@ -611,7 +616,7 @@ struct ThreadRow: View {
     var body: some View {
         let kind = RowStatus.kind(thread)
         HStack(alignment: .center, spacing: 10) {
-            ProjectTiles(projects: thread.projects ?? [])
+            ProjectTiles(projects: thread.projects ?? [], runnerId: thread.runnerId)
                 .overlay(alignment: .leading) {
                     if model.landing.contains(thread.threadId) {
                         // On its way to a new heading: the mark pops in as it lands.
@@ -635,7 +640,7 @@ struct ThreadRow: View {
                     }
                 }
             VStack(alignment: .leading, spacing: 3) {
-                Text(thread.title.isEmpty ? "Untitled" : thread.title)
+                Text(model.title(of: thread))
                     .font(.body.weight(emphasised ? .semibold : .regular))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -667,19 +672,19 @@ struct ThreadRow: View {
 
     /// The Mac's ThreadRowLook, as far as the phone's row knows: unread
     /// with nothing waiting on Mike is "done" (a tick); needing him, a dot.
-    private var done: Bool { RowStatus.kind(thread) == .time && thread.unread && !thread.needsYou }
+    private var done: Bool { RowStatus.kind(thread) == .time && thread.unread && !RowStatus.wantsYou(thread) }
     private var unread: Bool {
         let kind = RowStatus.kind(thread)
-        return kind == .needsYou || (thread.needsYou && kind != .working) || done
+        return kind == .needsYou || (RowStatus.wantsYou(thread) && kind != .working) || done
     }
-    private var emphasised: Bool { thread.needsYou || RowStatus.kind(thread) == .needsYou || done }
+    private var emphasised: Bool { RowStatus.wantsYou(thread) || RowStatus.kind(thread) == .needsYou || done }
 
     private var line2: String {
         var parts = [thread.placeText]
         // What a hibernating thread waits for, before where it is.
         if let wake = InboxSections.wakeLine(thread, now: model.now) { parts.insert(wake, at: 0) }
         if let runner = model.runnerName(thread.runnerId) { parts.append(runner) }
-        if let working = thread.working, thread.isBusy || (thread.pendingApproval == nil && !thread.waitingOnMike) { parts.append(working) }
+        if let working = thread.working, RowStatus.showsWorkingLine(thread) { parts.append(working) }
         return parts.joined(separator: " · ")
     }
 
@@ -900,6 +905,33 @@ private struct HibernateDialog: ViewModifier {
     private func change(_ thread: PhoneThread, _ change: ThreadChange) {
         model.hibernate(thread.threadId, change, leavingThread: leaving != nil)
         leaving?()
+    }
+}
+
+extension View {
+    /// Asks for a thread's new title, filled in with its current one.
+    func renameDialog(for target: Binding<PhoneThread?>) -> some View {
+        modifier(RenameDialog(target: target))
+    }
+}
+
+private struct RenameDialog: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Binding var target: PhoneThread?
+    @State private var text = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Rename thread", isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }), presenting: target) { thread in
+                TextField("Title", text: $text)
+                    .submitLabel(.done)
+                Button("Cancel", role: .cancel) {}
+                Button("Rename") { model.rename(thread.threadId, to: text) }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .onChange(of: target?.threadId) {
+                if let thread = target { text = model.shown(thread).title }
+            }
     }
 }
 
